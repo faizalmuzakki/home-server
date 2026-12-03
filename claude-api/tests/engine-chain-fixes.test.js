@@ -208,3 +208,26 @@ test('cmd finalText mentioning a rate limit is not a quota failure', { timeout: 
     await fsp.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('runCmdEngine returns an answer even when a background tool holds stdout after exit', { timeout: 8000 }, async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'engine-exit-grace-test-'));
+  const bin = path.join(dir, 'fake-cmd');
+  // Prints a finished result, leaves a background child on the inherited pipe, exits 0.
+  await fsp.writeFile(bin, '#!/bin/sh\necho \'{"type":"result","subtype":"success","finalText":"ok"}\'\nsleep 30 &\nexit 0\n');
+  await fsp.chmod(bin, 0o755);
+
+  const prevBin = process.env.CMD_BIN;
+  const prevTimeout = process.env.ENGINE_TIMEOUT_MS;
+  process.env.CMD_BIN = bin;
+  process.env.ENGINE_TIMEOUT_MS = '60000';
+  const startedAt = Date.now();
+  try {
+    const result = await runCmdEngine({ prompt: 'hi', sessionId: 'grace-test', requestId: 'grace-test' });
+    assert.equal(result.result, 'ok');
+    assert.ok(Date.now() - startedAt < 6000, 'settled shortly after exit, not at the timeout');
+  } finally {
+    restoreEnv('CMD_BIN', prevBin);
+    restoreEnv('ENGINE_TIMEOUT_MS', prevTimeout);
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});

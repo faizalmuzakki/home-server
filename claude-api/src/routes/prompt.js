@@ -732,7 +732,7 @@ function runClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTools, 
     let timedOut = false;
     let settled = false;
     let graceTimer = null;
-    const timeoutMs = engineTimeoutMs();
+    const timeoutMs = claudeTimeoutMs();
     let clearTimer = () => {};
 
     const settle = (fn) => {
@@ -858,7 +858,7 @@ function streamClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTool
     let timedOut = false;
     let settled = false;
     let graceTimer = null;
-    const timeoutMs = engineTimeoutMs();
+    const timeoutMs = claudeTimeoutMs();
     let clearTimer = () => {};
 
     const settle = (fn) => {
@@ -928,6 +928,15 @@ function streamClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTool
 function engineTimeoutMs() {
   const parsed = parseInt(process.env.ENGINE_TIMEOUT_MS || '120000', 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 120000;
+}
+
+// cl/cls run agentic requests (allowedTools, several turns) that legitimately
+// take minutes: their cap is separate and longer than the fallbacks' 2 min.
+// ponytail: total wall-clock cap, not an idle timeout; make the stream one
+// idle-based if a long live answer ever gets cut.
+function claudeTimeoutMs() {
+  const parsed = parseInt(process.env.CLAUDE_TIMEOUT_MS || '600000', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 600000;
 }
 
 /**
@@ -1015,8 +1024,14 @@ function runChildProcess({ engine, bin, args, env, cwd, sessionId, requestId, on
     proc.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
     proc.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
     proc.on('error', (err) => settle(() => reject(toEngineError(engine, err))));
-    proc.on('exit', () => { if (timedOut) resolveNow(); });
-    proc.on('close', () => resolveNow());
+    proc.on('exit', () => {
+      if (timedOut) return resolveNow();
+      // A finished engine whose background tool still holds stdout would keep
+      // 'close' from firing until the timeout: settle shortly after exit and
+      // reap whatever is left in its group.
+      graceTimer = setTimeout(() => { killTree(proc); resolveNow(); }, 2000);
+    });
+    proc.on('close', () => { killTree(proc); resolveNow(); });
   });
 }
 
@@ -1474,7 +1489,9 @@ export function runAgyFallback({ prompt, systemPrompt, effort, workdir, sessionI
     // --dangerously-skip-permissions allows tools like search_web, read_url_content, and curl
     // to execute in headless mode without prompting for approvals.
     const args = [
-      '-p', fullPrompt,
+      // A prompt starting with '-' would be read as an agy flag; a leading
+      // space is invisible to the model.
+      '-p', fullPrompt.startsWith('-') ? ` ${fullPrompt}` : fullPrompt,
       '--model', agyModel,
       '--output-format', 'json',
       '--disable-slash-commands',
