@@ -160,7 +160,8 @@ router.post('/stream', async (req, res) => {
     if (res.writableEnded) return;
     aborted = true;
     if (currentProc) {
-      try { currentProc.kill('SIGTERM'); } catch {}
+      killTree(currentProc);
+      currentProc = null;
     }
     log('warn', { event: 'stream_aborted', session_id: sessionId, request_id: req.id, duration_ms: Date.now() - startedAt });
     activeSessions.delete(sessionId);
@@ -230,7 +231,8 @@ router.post('/stream', async (req, res) => {
 
         const result = await runExternalEngine(engine, {
           prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId: req.id,
-        }, failures[0]?.reason);
+        }, failures[0]?.reason, (proc) => { currentProc = proc; });
+        currentProc = null;
         if (aborted) return;
         writeEvent(decorateResult(engine, result, failures));
         return finish(0);
@@ -574,7 +576,7 @@ function decorateResult(engine, result, failures) {
 /**
  * Dispatches a non-Claude engine. `agy` is the existing runner, unchanged.
  */
-function runExternalEngine(engine, params, reason) {
+function runExternalEngine(engine, params, reason, onSpawn = null) {
   switch (engine) {
     case 'agy':
       return runAgyFallback({
@@ -585,13 +587,14 @@ function runExternalEngine(engine, params, reason) {
         sessionId: params.sessionId,
         requestId: params.requestId,
         reason,
+        onSpawn,
       });
     case 'cmd':
-      return runCmdEngine(params);
+      return runCmdEngine(params, onSpawn);
     case 'opencode':
-      return runOpencodeEngine(params);
+      return runOpencodeEngine(params, onSpawn);
     case 'dsh':
-      return runDshEngine(params);
+      return runDshEngine(params, onSpawn);
     default:
       return Promise.reject(new EngineError(`Unknown engine: ${engine}`, { engine, reason: 'unknown engine' }));
   }
@@ -601,7 +604,7 @@ function runExternalEngine(engine, params, reason) {
  * Runs `cl` or `cls` in JSON mode. The two engines share the code; only the
  * child environment differs.
  */
-function runClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId }) {
+function runClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId }, onSpawn = null) {
   return new Promise((resolve, reject) => {
     const resolvedEffort = effort || process.env.DEFAULT_EFFORT || 'high';
     const startedAt = Date.now();
@@ -613,20 +616,51 @@ function runClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTools, 
     log('info', { event: 'cli_start', engine, mode: 'json', session_id: sessionId, request_id: requestId, model: resolvedModel, max_turns: resolvedMaxTurns, prompt_chars: prompt.length });
 
     const proc = spawn(bin, args, {
+      detached: true,
       env: claudeEnv(engine),
       cwd: workdir || '/tmp',
       // Close stdin — the CLI otherwise prints a "no stdin data received in 3s"
       // warning to stderr and adds a 3s startup delay.
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    if (onSpawn) onSpawn(proc);
 
     let stdout = '';
     let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    let graceTimer = null;
+    const timeoutMs = engineTimeoutMs();
+    let clearTimer = () => {};
+
+    const settle = (fn) => {
+      if (settled) return false;
+      settled = true;
+      clearTimer();
+      if (graceTimer) clearTimeout(graceTimer);
+      fn();
+      return true;
+    };
+    const failTimeout = () => settle(() => {
+      log('error', { event: 'cli_timeout', engine, session_id: sessionId, request_id: requestId, timeout_ms: timeoutMs });
+      reject(new EngineError(`Claude CLI (${engine}) timed out after ${timeoutMs}ms`, {
+        engine,
+        reason: `timed out after ${timeoutMs}ms`,
+      }));
+    });
+
+    clearTimer = armTimeout(proc, () => {
+      timedOut = true;
+      graceTimer = setTimeout(failTimeout, 2000);
+    }, timeoutMs).clear;
 
     proc.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
     proc.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
 
     proc.on('close', (code) => {
+      if (settled) return;
+      if (timedOut) return failTimeout();
+      settle(() => {
       const duration = Date.now() - startedAt;
       let parsed = null;
       try { parsed = JSON.parse(stdout); } catch { /* not JSON */ }
@@ -677,12 +711,17 @@ function runClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTools, 
       log('info', { event: 'cli_done', engine, session_id: sessionId, request_id: requestId, duration_ms: duration, model: resolvedModel, num_turns: parsed?.num_turns ?? null, cost_usd: parsed?.total_cost_usd ?? null });
       if (parsed && resolvedEffort) parsed.effort = resolvedEffort;
       resolve(parsed ?? stdout.trim());
+      });
+    });
+
+    proc.on('exit', (code) => {
+      if (timedOut) failTimeout();
     });
 
     proc.on('error', (err) => {
       const unavailable = err.code === 'ENOENT' || err.code === 'EACCES';
       log('error', { event: 'cli_spawn_failed', engine, session_id: sessionId, request_id: requestId, error: err.message });
-      reject(new EngineError(err.message, { engine, reason: unavailable ? 'unavailable' : err.message, unavailable }));
+      settle(() => reject(new EngineError(err.message, { engine, reason: unavailable ? 'unavailable' : err.message, unavailable })));
     });
   });
 }
@@ -703,6 +742,7 @@ function streamClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTool
     let proc;
     try {
       proc = spawn(bin, args, {
+        detached: true,
         env: claudeEnv(engine),
         cwd: workdir || '/tmp',
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -713,6 +753,32 @@ function streamClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTool
     if (onSpawn) onSpawn(proc);
 
     let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    let graceTimer = null;
+    const timeoutMs = engineTimeoutMs();
+    let clearTimer = () => {};
+
+    const settle = (fn) => {
+      if (settled) return false;
+      settled = true;
+      clearTimer();
+      if (graceTimer) clearTimeout(graceTimer);
+      fn();
+      return true;
+    };
+    const failTimeout = () => settle(() => {
+      log('error', { event: 'cli_timeout', mode: 'stream', engine, session_id: sessionId, request_id: requestId, timeout_ms: timeoutMs });
+      reject(new EngineError(`Claude CLI (${engine}) timed out after ${timeoutMs}ms`, {
+        engine,
+        reason: `timed out after ${timeoutMs}ms`,
+      }));
+    });
+
+    clearTimer = armTimeout(proc, () => {
+      timedOut = true;
+      graceTimer = setTimeout(failTimeout, 2000);
+    }, timeoutMs).clear;
 
     proc.stdout.on('data', (chunk) => {
       const lines = chunk.toString().split('\n').filter(Boolean);
@@ -729,10 +795,15 @@ function streamClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTool
       }
     });
 
-    proc.on('close', (code) => resolve({ code, stderr }));
+    proc.on('exit', () => { if (timedOut) failTimeout(); });
+    proc.on('close', (code) => {
+      if (settled) return;
+      if (timedOut) return failTimeout();
+      settle(() => resolve({ code, stderr }));
+    });
     proc.on('error', (err) => {
       const unavailable = err.code === 'ENOENT' || err.code === 'EACCES';
-      reject(new EngineError(err.message, { engine, reason: unavailable ? 'unavailable' : err.message, unavailable }));
+      settle(() => reject(new EngineError(err.message, { engine, reason: unavailable ? 'unavailable' : err.message, unavailable })));
     });
   });
 }
@@ -744,6 +815,29 @@ function streamClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTool
 function engineTimeoutMs() {
   const parsed = parseInt(process.env.ENGINE_TIMEOUT_MS || '120000', 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 120000;
+}
+
+/**
+ * Children are spawned detached (their own process group), so a timeout kills
+ * the CLI and anything it forked. A plain proc.kill() leaves grandchildren
+ * alive holding the stdout pipe, which keeps `close` from ever firing.
+ */
+export function killTree(proc) {
+  if (!proc || !proc.pid) return;
+  try { process.kill(-proc.pid, 'SIGKILL'); } catch {}
+}
+
+/**
+ * Arms an engine's hard timeout. On expiry it kills the whole process group and
+ * calls onExpire exactly once. Returns the timeout and a clear() to disarm.
+ */
+function armTimeout(proc, onExpire, timeoutMs = engineTimeoutMs()) {
+  const timer = setTimeout(() => {
+    killTree(proc);
+    onExpire(timeoutMs);
+  }, timeoutMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  return { timeoutMs, clear: () => clearTimeout(timer) };
 }
 
 function systemPrompted(systemPrompt, prompt) {
@@ -761,40 +855,55 @@ async function withTempDir(engine, fn) {
 
 /**
  * Runs one child process to completion. Stdin is /dev/null, output is captured,
- * and the process is SIGKILLed when the engine timeout expires.
+ * and the whole process group is SIGKILLed when the engine timeout expires.
  */
-function runChildProcess({ engine, bin, args, env, cwd, sessionId, requestId }) {
+function runChildProcess({ engine, bin, args, env, cwd, sessionId, requestId, onSpawn }) {
   return new Promise((resolve, reject) => {
     const timeoutMs = engineTimeoutMs();
     let proc;
     try {
-      proc = spawn(bin, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+      proc = spawn(bin, args, { detached: true, env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (err) {
       return reject(toEngineError(engine, err));
     }
+    if (onSpawn) onSpawn(proc);
 
     let stdout = '';
     let stderr = '';
     let timedOut = false;
     let settled = false;
+    let graceTimer = null;
+    let clearTimer = () => {};
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try { proc.kill('SIGKILL'); } catch {}
-    }, timeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
-
+    const snapshot = () => ({
+      code: proc.exitCode,
+      signal: proc.signalCode || null,
+      stdout,
+      stderr,
+      timedOut,
+      timeoutMs,
+    });
     const settle = (fn) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimer();
+      if (graceTimer) clearTimeout(graceTimer);
       fn();
     };
+    const resolveNow = () => settle(() => resolve(snapshot()));
+
+    clearTimer = armTimeout(proc, () => {
+      timedOut = true;
+      // The group is dead. Do not wait on `close`: a stray grandchild holding
+      // the stdout pipe can keep it from firing forever.
+      graceTimer = setTimeout(resolveNow, 2000);
+    }, timeoutMs).clear;
 
     proc.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
     proc.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
     proc.on('error', (err) => settle(() => reject(toEngineError(engine, err))));
-    proc.on('close', (code, signal) => settle(() => resolve({ code, signal, stdout, stderr, timedOut, timeoutMs })));
+    proc.on('exit', () => { if (timedOut) resolveNow(); });
+    proc.on('close', () => resolveNow());
   });
 }
 
@@ -901,7 +1010,7 @@ export function parseCmdOutput(stdout) {
   return null;
 }
 
-async function runCmdEngine({ prompt, systemPrompt, sessionId, requestId }) {
+export async function runCmdEngine({ prompt, systemPrompt, sessionId, requestId }, onSpawn = null) {
   const fullPrompt = systemPrompted(systemPrompt, prompt);
   const startedAt = Date.now();
 
@@ -918,7 +1027,7 @@ async function runCmdEngine({ prompt, systemPrompt, sessionId, requestId }) {
     const env = { ...cliEnv(), CMD_ZDR: '1', DO_NOT_TRACK: '1' };
 
     log('info', { event: 'cmd_start', session_id: sessionId, request_id: requestId, model: CMD_MODEL, prompt_chars: fullPrompt.length });
-    const { code, stdout, stderr, timedOut, timeoutMs } = await runChildProcess({ engine: 'cmd', bin, args, env, cwd, sessionId, requestId });
+    const { code, stdout, stderr, timedOut, timeoutMs } = await runChildProcess({ engine: 'cmd', bin, args, env, cwd, sessionId, requestId, onSpawn });
 
     if (timedOut) {
       throw new EngineError(`Command Code timed out after ${timeoutMs}ms`, { engine: 'cmd', reason: `timed out after ${timeoutMs}ms` });
@@ -989,7 +1098,7 @@ export function parseOpencodeEvents(stdout) {
   return { text: text.trim(), counts, error, events };
 }
 
-async function runOpencodeEngine({ prompt, systemPrompt, sessionId, requestId }) {
+async function runOpencodeEngine({ prompt, systemPrompt, sessionId, requestId }, onSpawn = null) {
   const fullPrompt = systemPrompted(systemPrompt, prompt);
   const startedAt = Date.now();
 
@@ -1005,7 +1114,7 @@ async function runOpencodeEngine({ prompt, systemPrompt, sessionId, requestId })
 
     log('info', { event: 'opencode_start', session_id: sessionId, request_id: requestId, model: OPENCODE_MODEL, prompt_chars: fullPrompt.length });
     const { code, stdout, stderr, timedOut, timeoutMs } = await runChildProcess({
-      engine: 'opencode', bin, args, env: cliEnv(), cwd, sessionId, requestId,
+      engine: 'opencode', bin, args, env: cliEnv(), cwd, sessionId, requestId, onSpawn,
     });
 
     if (timedOut) {
@@ -1068,7 +1177,7 @@ export function parseDshOutput(stdout) {
   return { final, counts, error, events };
 }
 
-async function runDshEngine({ prompt, systemPrompt, sessionId, requestId }) {
+async function runDshEngine({ prompt, systemPrompt, sessionId, requestId }, onSpawn = null) {
   const fullPrompt = systemPrompted(systemPrompt, prompt);
   const startedAt = Date.now();
 
@@ -1096,7 +1205,7 @@ async function runDshEngine({ prompt, systemPrompt, sessionId, requestId }) {
     if (process.env.DEEPSEEK_API_KEY) env.DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
 
     log('info', { event: 'dsh_start', session_id: sessionId, request_id: requestId, model: DSH_MODEL, prompt_chars: fullPrompt.length });
-    const { code, stdout, stderr, timedOut, timeoutMs } = await runChildProcess({ engine: 'dsh', bin, args, env, cwd, sessionId, requestId });
+    const { code, stdout, stderr, timedOut, timeoutMs } = await runChildProcess({ engine: 'dsh', bin, args, env, cwd, sessionId, requestId, onSpawn });
 
     if (timedOut) {
       throw new EngineError(`DeepSeek Harness timed out after ${timeoutMs}ms`, { engine: 'dsh', reason: `timed out after ${timeoutMs}ms` });
@@ -1222,7 +1331,7 @@ export function parseAgyJson(stdout) {
  * Invokes the Antigravity CLI as a fallback engine using Gemini.
  * Enables browsing and web grounding via --dangerously-skip-permissions.
  */
-export function runAgyFallback({ prompt, systemPrompt, effort, workdir, sessionId, requestId, reason }) {
+export function runAgyFallback({ prompt, systemPrompt, effort, workdir, sessionId, requestId, reason, onSpawn = null }) {
   return new Promise((resolve, reject) => {
     const { agyModel, canonicalModel, effort: resolvedEffort } = resolveFallbackModel(effort);
     const agyBin = process.env.AGY_BIN || 'agy';
@@ -1251,18 +1360,49 @@ export function runAgyFallback({ prompt, systemPrompt, effort, workdir, sessionI
     });
 
     const proc = spawn(agyBin, args, {
+      detached: true,
       env: cliEnv(),
       cwd: workdir || '/tmp',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    if (onSpawn) onSpawn(proc);
 
     let stdout = '';
     let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    let graceTimer = null;
+    const timeoutMs = engineTimeoutMs();
+    let clearTimer = () => {};
+
+    const settle = (fn) => {
+      if (settled) return false;
+      settled = true;
+      clearTimer();
+      if (graceTimer) clearTimeout(graceTimer);
+      fn();
+      return true;
+    };
+    const failTimeout = () => settle(() => {
+      log('error', { event: 'agy_timeout', session_id: sessionId, request_id: requestId, timeout_ms: timeoutMs });
+      reject(new EngineError(`Antigravity fallback timed out after ${timeoutMs}ms`, {
+        engine: 'agy',
+        reason: `timed out after ${timeoutMs}ms`,
+      }));
+    });
+
+    clearTimer = armTimeout(proc, () => {
+      timedOut = true;
+      graceTimer = setTimeout(failTimeout, 2000);
+    }, timeoutMs).clear;
 
     proc.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
     proc.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
 
     proc.on('close', (code) => {
+      if (settled) return;
+      if (timedOut) return failTimeout();
+      settle(() => {
       const duration = Date.now() - startedAt;
       const parsed = parseAgyJson(stdout);
 
@@ -1338,6 +1478,11 @@ export function runAgyFallback({ prompt, systemPrompt, effort, workdir, sessionI
           },
         },
       });
+      });
+    });
+
+    proc.on('exit', (code) => {
+      if (timedOut) failTimeout();
     });
 
     proc.on('error', (err) => {
@@ -1348,7 +1493,7 @@ export function runAgyFallback({ prompt, systemPrompt, effort, workdir, sessionI
         request_id: requestId,
         error: err.message,
       });
-      reject(new EngineError(err.message, { engine: 'agy', reason: unavailable ? 'unavailable' : err.message, unavailable }));
+      settle(() => reject(new EngineError(err.message, { engine: 'agy', reason: unavailable ? 'unavailable' : err.message, unavailable })));
     });
   });
 }
