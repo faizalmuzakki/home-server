@@ -10,6 +10,7 @@ import {
   buildCmdArgs,
   buildOpencodeArgs,
   buildDshArgs,
+  createLineDecoder,
 } from '../src/routes/prompt.js';
 
 function restoreEnv(name, value) {
@@ -124,4 +125,28 @@ test('argv builders keep a flag-like prompt out of option parsing', () => {
   const cmd = buildCmdArgs(prompt);
   assert.equal(cmd[0], `--print=${prompt}`);
   assert.equal(cmd.filter((arg) => arg === prompt).length, 0);
+});
+
+test('createLineDecoder joins split chunks and flushes the tail', () => {
+  const decoder = createLineDecoder();
+  const lines = [
+    ...decoder.push('{"a":'),
+    ...decoder.push('1}\n{"b"'),
+    ...decoder.push(':2}\n'),
+  ];
+  assert.deepEqual(lines, ['{"a":1}', '{"b":2}']);
+
+  assert.deepEqual(decoder.push('{"c":3}'), []);
+  assert.deepEqual(decoder.end(), ['{"c":3}']);
+});
+
+test('createLineDecoder keeps a multibyte character split across buffers intact', () => {
+  const decoder = createLineDecoder();
+  const buffer = Buffer.from('héllo\n', 'utf8');
+  // Split in the middle of the two-byte é.
+  const lines = [
+    ...decoder.push(buffer.subarray(0, 2)),
+    ...decoder.push(buffer.subarray(2)),
+  ];
+  assert.deepEqual(lines, ['héllo']);
 });

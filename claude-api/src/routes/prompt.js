@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
+import { StringDecoder } from 'string_decoder';
 import fs from 'fs';
 import fsp from 'fs/promises';
 import os from 'os';
@@ -188,6 +189,10 @@ router.post('/stream', async (req, res) => {
         continue;
       }
 
+      // Once a streaming engine has answered visibly, it owns the response: a
+      // mid-answer failure must not be replaced by another engine's answer.
+      let live = false;
+
       try {
         if (engine === 'cl' || engine === 'cls') {
           // Hold this engine's events until it produces a real answer: a
@@ -195,7 +200,6 @@ router.post('/stream', async (req, res) => {
           // event carrying `error` and a `result`, which must not reach the
           // client before the next engine answers.
           const held = [];
-          let live = false;
           const send = (data) => { if (!res.writableEnded) res.write(`data: ${data}\n\n`); };
           const goLive = () => { live = true; held.splice(0).forEach(send); };
           const { code, stderr } = await streamClaudeEngine(engine, {
@@ -225,6 +229,12 @@ router.post('/stream', async (req, res) => {
             log('warn', { event: 'engine_quota_cooldown', engine, session_id: sessionId, request_id: req.id, reason });
           }
           log('warn', { event: 'engine_failed', mode: 'stream', engine, reason, session_id: sessionId, request_id: req.id, exit_code: code });
+          if (live) {
+            // The client already has part of this answer. Switching engines now
+            // would splice two answers together, so end the stream instead.
+            writeEvent({ type: 'error', message: `${engine} failed mid-answer: ${shortReason(reason)}` });
+            return finish(1);
+          }
           failures.push({ engine, reason: shortReason(reason) });
           continue;
         }
@@ -252,6 +262,10 @@ router.post('/stream', async (req, res) => {
           request_id: req.id,
           error: err.message,
         });
+        if (live) {
+          writeEvent({ type: 'error', message: `${engine} failed mid-answer: ${shortReason(err.reason || err.message)}` });
+          return finish(1);
+        }
         failures.push({ engine, reason: shortReason(err.reason || err.message) });
       }
     }
@@ -313,6 +327,37 @@ function advisoryLines(stderr) {
     .map(line => line.trim())
     .filter(line => line.startsWith('⚠'));
   return lines.length ? lines : null;
+}
+
+/**
+ * Incremental NDJSON/line splitter for streamed stdout/stderr. A chunk can end
+ * mid-line or even mid-UTF-8 character, so decode with StringDecoder and carry
+ * the trailing partial line to the next chunk. `end()` flushes it.
+ */
+export function createLineDecoder() {
+  const decoder = new StringDecoder('utf8');
+  let buffer = '';
+
+  const take = (flush) => {
+    const lines = buffer.split('\n');
+    buffer = lines.pop();
+    if (flush && buffer) {
+      lines.push(buffer);
+      buffer = '';
+    }
+    return lines;
+  };
+
+  return {
+    push(chunk) {
+      buffer += decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+      return take(false);
+    },
+    end() {
+      buffer += decoder.end();
+      return take(true);
+    },
+  };
 }
 
 /**
@@ -812,25 +857,36 @@ function streamClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTool
       graceTimer = setTimeout(failTimeout, 2000);
     }, timeoutMs).clear;
 
+    const stdoutLines = createLineDecoder();
+    const stderrLines = createLineDecoder();
+
+    const handleStdoutLine = (line) => {
+      if (line) writeLine(line);
+    };
+    const handleStderrLine = (line) => {
+      if (!line) return;
+      stderr += `${line}\n`;
+      // Advisory lines are noise on every run; don't surface them as errors.
+      const real = stripAdvisories(line);
+      if (real) writeEvent({ type: 'error', message: real });
+    };
+
     proc.stdout.on('data', (chunk) => {
-      const lines = chunk.toString().split('\n').filter(Boolean);
-      for (const line of lines) writeLine(line);
+      for (const line of stdoutLines.push(chunk)) handleStdoutLine(line);
     });
 
     proc.stderr.on('data', (chunk) => {
-      const text = chunk.toString();
-      stderr += text;
-      // Advisory lines are noise on every run; don't surface them as errors.
-      const real = stripAdvisories(text);
-      if (real) {
-        writeEvent({ type: 'error', message: real });
-      }
+      for (const line of stderrLines.push(chunk)) handleStderrLine(line);
     });
 
     proc.on('exit', () => { if (timedOut) failTimeout(); });
     proc.on('close', (code) => {
       if (settled) return;
       if (timedOut) return failTimeout();
+      // A chunk can end mid-line; the final partial line still belongs to the
+      // stream and may be the result event we need for quota detection.
+      for (const line of stdoutLines.end()) handleStdoutLine(line);
+      for (const line of stderrLines.end()) handleStderrLine(line);
       settle(() => resolve({ code, stderr }));
     });
     proc.on('error', (err) => {
