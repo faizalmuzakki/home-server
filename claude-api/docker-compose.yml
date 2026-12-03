@@ -21,7 +21,7 @@ services:
       # Free Gemini fallback via host-mounted Antigravity (agy) CLI when the
       # Claude Code CLI hits weekly or session usage limits (429) or auth fails.
       - AGY_BIN=/host-local-bin/agy
-      - FALLBACK_MODEL=${FALLBACK_MODEL:-gemini-3.8-flash}
+      - FALLBACK_MODEL=${FALLBACK_MODEL:-gemini-4-hydrogen}
       - DEFAULT_EFFORT=${DEFAULT_EFFORT:-high}
     volumes:
       - workspace:/workspace:rw

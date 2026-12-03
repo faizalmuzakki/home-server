@@ -54,7 +54,7 @@ function checkAgyFallback() {
   const hasToken = fs.existsSync(tokenPath) || Boolean(process.env.GEMINI_API_KEY);
 
   if (hasBin && hasToken) {
-    console.log(`Antigravity fallback ready (bin: ${agyBin}, model: ${process.env.FALLBACK_MODEL || 'gemini-3.8-flash'})`);
+    console.log(`Antigravity fallback ready (bin: ${agyBin}, model: ${process.env.FALLBACK_MODEL || 'gemini-4-hydrogen'})`);
   } else {
     console.warn(`Antigravity fallback not fully ready (hasBin: ${hasBin}, hasToken: ${hasToken})`);
   }

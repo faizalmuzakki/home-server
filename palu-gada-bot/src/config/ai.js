@@ -10,7 +10,7 @@ export const COST_FOOTER_KEY = 'ai_cost_footer';
 /**
  * Turns a model id into a display name:
  * claude-sonnet-4-6 -> Claude Sonnet 4.6
- * gemini-3.8-flash -> Gemini 3.8 Flash
+ * gemini-4-hydrogen -> Gemini 4 Hydrogen
  * gpt-oss-120b -> GPT-OSS 120B
  * qwen-2.1 -> Qwen 2.1
  */

@@ -65,12 +65,12 @@ check(
 check(
     'fallback model appends (fallback) tag',
     formatAiFooter({
-        model: 'gemini-3.8-flash',
+        model: 'gemini-4-hydrogen',
         effort: 'high',
         fallback: true,
         usage: { inputTokens: 8003, outputTokens: 120, cachedTokens: 0, costUSD: null },
     }).text,
-    'Powered by Gemini 3.8 Flash (fallback) • high effort • 8.0k in / 120 out'
+    'Powered by Gemini 4 Hydrogen (fallback) • high effort • 8.0k in / 120 out'
 );
 
 check(
