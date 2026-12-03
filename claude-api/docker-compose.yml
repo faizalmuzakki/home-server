@@ -23,6 +23,16 @@ services:
       - AGY_BIN=/host-local-bin/agy
       - FALLBACK_MODEL=${FALLBACK_MODEL:-gemini-4-hydrogen}
       - DEFAULT_EFFORT=${DEFAULT_EFFORT:-high}
+      # Fallback chain, in order. A missing binary is skipped; a quota failure
+      # only cools down the engine that hit it.
+      - ENGINE_CHAIN=${ENGINE_CHAIN:-cl,cls,agy,cmd,opencode,dsh}
+      - ENGINE_TIMEOUT_MS=${ENGINE_TIMEOUT_MS:-120000}
+      # DeepSeek Harness (dsh). Empty is fine: dsh then fails auth and the walk
+      # moves on to the next engine.
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      # opencode-ai@2.0.26 is not on npm, so OpenCode runs from the host-mounted
+      # binary below.
+      - OPENCODE_BIN=/host-opencode-bin/opencode
     volumes:
       - workspace:/workspace:rw
       # rw (running as 1000:1000) so the CLI can write refreshed OAuth tokens
@@ -37,6 +47,18 @@ services:
       - /home/solork/.local/bin:/host-local-bin:ro
       # Antigravity CLI state and OAuth credentials.
       - /home/solork/.gemini/antigravity-cli:/home/claude/.gemini/antigravity-cli:rw
+      # Second Claude subscription. CLAUDE_CONFIG_DIR=/home/claude/.claude-sub
+      # makes the CLI keep .claude.json inside this dir, so one mount covers it.
+      - /home/solork/.claude-sub:/home/claude/.claude-sub:rw
+      # Command Code auth/state (cmd).
+      - /home/solork/.commandcode:/home/claude/.commandcode:rw
+      # OpenCode state (the credential DB lives here) + read-only config.
+      - /home/solork/.local/share/opencode:/home/claude/.local/share/opencode:rw
+      - /home/solork/.config/opencode:/home/claude/.config/opencode:ro
+      # DeepSeek Harness sessions/profile state.
+      - /home/solork/.local/share/dsh-home:/home/claude/.local/share/dsh-home:rw
+      # OpenCode binary: not installable from npm at the pinned version.
+      - /home/solork/.opencode/bin:/host-opencode-bin:ro
     ports:
       - "127.0.0.1:3100:3100"
     networks:
