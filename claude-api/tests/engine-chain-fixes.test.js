@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { runCmdEngine } from '../src/routes/prompt.js';
+import { runCmdEngine, engineEnv } from '../src/routes/prompt.js';
 
 function restoreEnv(name, value) {
   if (value === undefined) delete process.env[name];
@@ -33,5 +33,64 @@ test('runCmdEngine kills the process group and rejects within 3s on timeout', { 
     restoreEnv('CMD_BIN', prevBin);
     restoreEnv('ENGINE_TIMEOUT_MS', prevTimeout);
     await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('engineEnv is a least-privilege allowlist per engine', () => {
+  const keys = [
+    'API_SECRET', 'NODE_OPTIONS', 'DEEPSEEK_API_KEY', 'GEMINI_API_KEY',
+    'ANTHROPIC_API_KEY', 'CLAUDE_CONFIG_DIR', 'CMD_ZDR', 'DO_NOT_TRACK',
+  ];
+  const saved = {};
+  for (const key of keys) saved[key] = process.env[key];
+
+  process.env.API_SECRET = 'server-secret';
+  process.env.NODE_OPTIONS = '--max-old-space-size=1';
+  process.env.DEEPSEEK_API_KEY = 'deepseek-key';
+  process.env.GEMINI_API_KEY = 'gemini-key';
+  process.env.ANTHROPIC_API_KEY = 'anthropic-key';
+  process.env.CLAUDE_CONFIG_DIR = '/should-not-leak';
+
+  try {
+    const cl = engineEnv('cl');
+    assert.equal(cl.CLAUDE_CONFIG_DIR, undefined);
+    assert.equal(cl.API_SECRET, undefined);
+    assert.equal(cl.NODE_OPTIONS, undefined);
+    assert.equal(cl.DEEPSEEK_API_KEY, undefined);
+    assert.equal(cl.ANTHROPIC_API_KEY, undefined);
+    assert.equal(cl.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '1');
+    if (process.env.PATH) assert.equal(cl.PATH, process.env.PATH);
+
+    const cls = engineEnv('cls');
+    assert.equal(cls.CLAUDE_CONFIG_DIR, '/home/claude/.claude-sub');
+    assert.equal(cls.API_SECRET, undefined);
+    assert.equal(cls.DEEPSEEK_API_KEY, undefined);
+
+    const agy = engineEnv('agy');
+    assert.equal(agy.GEMINI_API_KEY, 'gemini-key');
+    assert.equal(agy.API_SECRET, undefined);
+    assert.equal(agy.DEEPSEEK_API_KEY, undefined);
+
+    const cmd = engineEnv('cmd');
+    assert.equal(cmd.CMD_ZDR, '1');
+    assert.equal(cmd.DO_NOT_TRACK, '1');
+    assert.equal(cmd.API_SECRET, undefined);
+    assert.equal(cmd.NODE_OPTIONS, undefined);
+    assert.equal(cmd.DEEPSEEK_API_KEY, undefined);
+
+    const opencode = engineEnv('opencode');
+    assert.equal(opencode.API_SECRET, undefined);
+    assert.equal(opencode.NODE_OPTIONS, undefined);
+    assert.equal(opencode.DEEPSEEK_API_KEY, undefined);
+
+    const dsh = engineEnv('dsh');
+    assert.equal(dsh.DSH_TELEMETRY_MODE, 'DISABLED');
+    assert.equal(dsh.DSH_HOME, '/home/claude/.local/share/dsh-home');
+    assert.equal(dsh.NARB_DISABLE_NATIVE_CACHE, '1');
+    assert.equal(dsh.DEEPSEEK_API_KEY, 'deepseek-key');
+    assert.equal(dsh.API_SECRET, undefined);
+    assert.equal(dsh.NODE_OPTIONS, undefined);
+  } finally {
+    for (const key of keys) restoreEnv(key, saved[key]);
   }
 });

@@ -316,29 +316,58 @@ function advisoryLines(stderr) {
 }
 
 /**
- * ANTHROPIC_API_KEY must not reach the CLI. The CLI prefers it over the mounted
- * claude.ai OAuth login, so leaving it in the environment made every prompt bill
- * the API instead of the subscription (and emitted the connectors advisory on
- * each run). It stays on process.env for runAnthropicFallback.
+ * Children get a least-privilege environment, never a copy of the server's.
+ * API_SECRET, NODE_OPTIONS, ANTHROPIC_API_KEY, GH_TOKEN and friends stay in the
+ * server process. `cl`/`cls` config dirs and the DeepSeek key are added per
+ * engine below.
  */
-function cliEnv() {
-  const env = { ...process.env, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' };
-  delete env.ANTHROPIC_API_KEY;
+const CHILD_ENV_KEYS = ['PATH', 'HOME', 'TZ', 'LANG', 'TERM'];
+
+function baseEnv() {
+  const env = { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' };
+  for (const key of CHILD_ENV_KEYS) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
   return env;
 }
 
 /**
- * `cl` is the original login: ~/.claude + ~/.claude.json under HOME. An
- * inherited CLAUDE_CONFIG_DIR would silently point it at the second account, so
- * delete it. `cls` is the second account, whose .claude.json lives inside that
- * config dir.
+ * The exact environment one engine needs.
+ *  - cl: nothing extra (and no CLAUDE_CONFIG_DIR)
+ *  - cls: the second account's config dir
+ *  - agy: its mounted state dir; GEMINI_API_KEY only when the operator uses one
+ *  - cmd: Command Code's non-interactive/no-telemetry switches
+ *  - opencode: nothing extra (HOME covers its data/config paths)
+ *  - dsh: its state dir, no telemetry, no native cache, and its own API key
  */
-function claudeEnv(engine) {
-  const env = cliEnv();
-  if (engine === 'cls') {
-    env.CLAUDE_CONFIG_DIR = SUB_CLAUDE_CONFIG_DIR;
-  } else {
-    delete env.CLAUDE_CONFIG_DIR;
+export function engineEnv(engine) {
+  const env = baseEnv();
+  switch (engine) {
+    case 'cl':
+      break;
+    case 'cls':
+      env.CLAUDE_CONFIG_DIR = SUB_CLAUDE_CONFIG_DIR;
+      break;
+    case 'agy':
+      if (process.env.GEMINI_API_KEY) env.GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+      break;
+    case 'cmd':
+      env.CMD_ZDR = '1';
+      env.DO_NOT_TRACK = '1';
+      break;
+    case 'opencode':
+      break;
+    case 'dsh':
+      env.DSH_TELEMETRY_MODE = 'DISABLED';
+      env.DSH_HOME = '/home/claude/.local/share/dsh-home';
+      // dsh's native-addon loader copies its .node into os.tmpdir() and loads
+      // it from there; /tmp is a noexec tmpfs here ("failed to map segment").
+      // Load it in place from the image instead.
+      env.NARB_DISABLE_NATIVE_CACHE = '1';
+      if (process.env.DEEPSEEK_API_KEY) env.DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
+      break;
+    default:
+      throw new Error(`Unknown engine: ${engine}`);
   }
   return env;
 }
@@ -617,7 +646,7 @@ function runClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTools, 
 
     const proc = spawn(bin, args, {
       detached: true,
-      env: claudeEnv(engine),
+      env: engineEnv(engine),
       cwd: workdir || '/tmp',
       // Close stdin — the CLI otherwise prints a "no stdin data received in 3s"
       // warning to stderr and adds a 3s startup delay.
@@ -743,7 +772,7 @@ function streamClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTool
     try {
       proc = spawn(bin, args, {
         detached: true,
-        env: claudeEnv(engine),
+        env: engineEnv(engine),
         cwd: workdir || '/tmp',
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -1024,7 +1053,7 @@ export async function runCmdEngine({ prompt, systemPrompt, sessionId, requestId 
       '--no-auto-update',
       '--max-turns', '1',
     ];
-    const env = { ...cliEnv(), CMD_ZDR: '1', DO_NOT_TRACK: '1' };
+    const env = engineEnv('cmd');
 
     log('info', { event: 'cmd_start', session_id: sessionId, request_id: requestId, model: CMD_MODEL, prompt_chars: fullPrompt.length });
     const { code, stdout, stderr, timedOut, timeoutMs } = await runChildProcess({ engine: 'cmd', bin, args, env, cwd, sessionId, requestId, onSpawn });
@@ -1114,7 +1143,7 @@ async function runOpencodeEngine({ prompt, systemPrompt, sessionId, requestId },
 
     log('info', { event: 'opencode_start', session_id: sessionId, request_id: requestId, model: OPENCODE_MODEL, prompt_chars: fullPrompt.length });
     const { code, stdout, stderr, timedOut, timeoutMs } = await runChildProcess({
-      engine: 'opencode', bin, args, env: cliEnv(), cwd, sessionId, requestId, onSpawn,
+      engine: 'opencode', bin, args, env: engineEnv('opencode'), cwd, sessionId, requestId, onSpawn,
     });
 
     if (timedOut) {
@@ -1193,16 +1222,7 @@ async function runDshEngine({ prompt, systemPrompt, sessionId, requestId }, onSp
       '--approval-policy', 'never',
       fullPrompt,
     ];
-    const env = {
-      ...cliEnv(),
-      DSH_TELEMETRY_MODE: 'DISABLED',
-      DSH_HOME: '/home/claude/.local/share/dsh-home',
-      // dsh's native-addon loader copies its .node into os.tmpdir() and loads
-      // it from there; /tmp is a noexec tmpfs here ("failed to map segment").
-      // Load it in place from the image instead.
-      NARB_DISABLE_NATIVE_CACHE: '1',
-    };
-    if (process.env.DEEPSEEK_API_KEY) env.DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
+    const env = engineEnv('dsh');
 
     log('info', { event: 'dsh_start', session_id: sessionId, request_id: requestId, model: DSH_MODEL, prompt_chars: fullPrompt.length });
     const { code, stdout, stderr, timedOut, timeoutMs } = await runChildProcess({ engine: 'dsh', bin, args, env, cwd, sessionId, requestId, onSpawn });
@@ -1361,7 +1381,7 @@ export function runAgyFallback({ prompt, systemPrompt, effort, workdir, sessionI
 
     const proc = spawn(agyBin, args, {
       detached: true,
-      env: cliEnv(),
+      env: engineEnv('agy'),
       cwd: workdir || '/tmp',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
