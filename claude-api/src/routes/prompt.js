@@ -189,18 +189,31 @@ router.post('/stream', async (req, res) => {
 
       try {
         if (engine === 'cl' || engine === 'cls') {
+          // Hold this engine's events until it produces a real answer: a
+          // login that fails (429, expired auth) still streams an assistant
+          // event carrying `error` and a `result`, which must not reach the
+          // client before the next engine answers.
+          const held = [];
+          let live = false;
+          const send = (data) => { if (!res.writableEnded) res.write(`data: ${data}\n\n`); };
+          const goLive = () => { live = true; held.splice(0).forEach(send); };
           const { code, stderr } = await streamClaudeEngine(engine, {
             prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId: req.id,
           }, {
             writeLine: (line) => {
-              if (!res.writableEnded) res.write(`data: ${line}\n\n`);
+              if (live) return send(line);
+              let obj = null;
+              try { obj = JSON.parse(line); } catch { /* not JSON: hold it */ }
+              held.push(line);
+              if (obj?.type === 'assistant' && !obj.error) goLive();
             },
-            writeEvent,
+            writeEvent: (event) => (live ? writeEvent(event) : held.push(JSON.stringify(event))),
           }, (proc) => { currentProc = proc; });
           currentProc = null;
           if (aborted) return;
 
           if (code === 0) {
+            if (!live) goLive();
             log('info', { event: 'cli_done', mode: 'stream', engine, session_id: sessionId, request_id: req.id, duration_ms: Date.now() - startedAt, exit_code: code });
             return finish(0);
           }
