@@ -519,7 +519,9 @@ function isQuotaText(text) {
 }
 
 function isEngineQuotaError(err) {
-  return err?.quota === true || isQuotaReason(err?.reason) || isQuotaText(err?.message);
+  // Every runner that can fail on quota sets this explicitly from structured
+  // error fields. Do not re-test the message: it can contain model output.
+  return err?.quota === true;
 }
 
 function shortReason(reason, max = 200) {
@@ -1090,12 +1092,14 @@ function externalEngineResult(engine, model, text, counts) {
   };
 }
 
-function noTextError(engine, label, { stdout, stderr, code }) {
-  const detail = stripAdvisories(stderr) || `exited with code ${code}`;
+function noTextError(engine, label, { stderr, code, quotaText = '' }) {
+  const cleanStderr = stripAdvisories(stderr);
+  const detail = cleanStderr || `exited with code ${code}`;
   return new EngineError(`${label} produced no text: ${shortReason(detail)}`, {
     engine,
     reason: detail,
-    quota: isQuotaText(`${stdout || ''}\n${stderr || ''}`),
+    // Never test the model's own stdout here; structured error text only.
+    quota: isQuotaText(`${quotaText}\n${cleanStderr}`),
   });
 }
 
@@ -1156,16 +1160,19 @@ export async function runCmdEngine({ prompt, systemPrompt, sessionId, requestId 
 
     const parsed = parseCmdOutput(stdout);
     if (!parsed || parsed.subtype !== 'success') {
-      const detail = parsed?.error || stripAdvisories(stderr) || parsed?.finalText || `exited with code ${code}`;
+      const cleanStderr = stripAdvisories(stderr);
+      const detail = parsed?.error || cleanStderr || parsed?.finalText || `exited with code ${code}`;
       throw new EngineError(`Command Code failed: ${shortReason(detail)}`, {
         engine: 'cmd',
         reason: detail,
-        quota: isQuotaText(`${stdout}\n${stderr}`),
+        // Structured error field + stderr only. finalText is model output and
+        // must not be able to park the engine on a false quota match.
+        quota: isQuotaText([parsed?.error, cleanStderr].filter(Boolean).join('\n')),
       });
     }
 
     const text = typeof parsed.finalText === 'string' ? parsed.finalText.trim() : '';
-    if (!text) throw noTextError('cmd', 'Command Code', { stdout, stderr, code });
+    if (!text) throw noTextError('cmd', 'Command Code', { stderr, code, quotaText: parsed?.error || '' });
 
     const counts = tokenCounts(parsed.usage || {});
     log('info', {
@@ -1202,6 +1209,7 @@ export function parseOpencodeEvents(stdout) {
   let text = '';
   let counts = zeroCounts();
   let error = null;
+  let errorText = '';
 
   for (const event of events) {
     const part = event?.part;
@@ -1210,13 +1218,16 @@ export function parseOpencodeEvents(stdout) {
       else if (typeof event?.text === 'string') text += event.text;
     }
     if (event?.type === 'error') {
-      error = event?.error?.message || event?.error?.type || error;
+      const err = event?.error ?? event?.message;
+      error = err?.message || err?.type || (typeof err === 'string' ? err : error);
+      // Structured error only; the model's text parts are never quota evidence.
+      if (err !== undefined) errorText += `${typeof err === 'string' ? err : JSON.stringify(err)}\n`;
     }
     const tokens = part?.tokens || event?.tokens || event?.usage;
     if (tokens && typeof tokens === 'object') counts = addCounts(counts, tokenCounts(tokens));
   }
 
-  return { text: text.trim(), counts, error, events };
+  return { text: text.trim(), counts, error, errorText, events };
 }
 
 export function buildOpencodeArgs(prompt) {
@@ -1247,7 +1258,8 @@ async function runOpencodeEngine({ prompt, systemPrompt, sessionId, requestId },
       throw new EngineError(`OpenCode produced no text: ${shortReason(detail)}`, {
         engine: 'opencode',
         reason: detail,
-        quota: isQuotaText(`${stdout}\n${stderr}`),
+        // type:"error" event's error object + stderr, never the text parts.
+        quota: isQuotaText([parsed.errorText, stripAdvisories(stderr)].filter(Boolean).join('\n')),
       });
     }
 
@@ -1335,12 +1347,17 @@ async function runDshEngine({ prompt, systemPrompt, sessionId, requestId }, onSp
       throw new EngineError(`DeepSeek Harness failed: ${shortReason(detail)}`, {
         engine: 'dsh',
         reason: detail,
-        quota: isQuotaText(`${stdout}\n${stderr}`),
+        // Structured error event / final reason + stderr, never final.text.
+        quota: isQuotaText([
+          parsed.error,
+          parsed.final?.reason ? JSON.stringify(parsed.final.reason) : '',
+          stripAdvisories(stderr),
+        ].filter(Boolean).join('\n')),
       });
     }
 
     const text = typeof parsed.final.text === 'string' ? parsed.final.text.trim() : '';
-    if (!text) throw noTextError('dsh', 'DeepSeek Harness', { stdout, stderr, code });
+    if (!text) throw noTextError('dsh', 'DeepSeek Harness', { stderr, code, quotaText: [parsed.error, parsed.final?.reason?.kind].filter(Boolean).join('\n') });
 
     log('info', {
       event: 'dsh_done',

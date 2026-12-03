@@ -180,3 +180,31 @@ test('streamFailureReason reads quota from the result line, not just the exit co
   assert.equal(plain.quota, false);
   assert.equal(plain.reason, 'exited with code 1');
 });
+
+test('cmd finalText mentioning a rate limit is not a quota failure', { timeout: 5000 }, async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'engine-quota-false-positive-'));
+  const bin = path.join(dir, 'fake-cmd');
+  await fsp.writeFile(bin, [
+    '#!/usr/bin/env node',
+    "console.log(JSON.stringify({ type: 'result', subtype: 'error', finalText: 'rate limit', error: '' }));",
+    "console.error('parse error');",
+  ].join('\n'));
+  await fsp.chmod(bin, 0o755);
+
+  const prevBin = process.env.CMD_BIN;
+  const prevTimeout = process.env.ENGINE_TIMEOUT_MS;
+  process.env.CMD_BIN = bin;
+  process.env.ENGINE_TIMEOUT_MS = '5000';
+
+  try {
+    const err = await runCmdEngine({ prompt: 'hi', sessionId: 'quota-test', requestId: 'quota-test' })
+      .then(() => null, (e) => e);
+    assert.ok(err, 'cmd should have failed');
+    assert.equal(err.quota, false, 'model finalText must not mark the engine as quota-limited');
+    assert.match(err.message, /parse error/);
+  } finally {
+    restoreEnv('CMD_BIN', prevBin);
+    restoreEnv('ENGINE_TIMEOUT_MS', prevTimeout);
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
