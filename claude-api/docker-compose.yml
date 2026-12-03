@@ -52,9 +52,9 @@ services:
       - /home/solork/.claude-sub:/home/claude/.claude-sub:rw
       # Command Code auth/state (cmd).
       - /home/solork/.commandcode:/home/claude/.commandcode:rw
-      # OpenCode state (the credential DB lives here) + read-only config.
+      # OpenCode state: a fresh DB holding only the OpenCode Go login (no
+      # config mount: the bot runs with OpenCode's defaults).
       - /home/solork/.local/share/opencode:/home/claude/.local/share/opencode:rw
-      - /home/solork/.config/opencode:/home/claude/.config/opencode:ro
       # DeepSeek Harness sessions/profile state.
       - /home/solork/.local/share/dsh-home:/home/claude/.local/share/dsh-home:rw
       # OpenCode binary: not installable from npm at the pinned version.
