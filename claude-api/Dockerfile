@@ -35,7 +35,7 @@ COPY . .
 # Run as uid/gid 1000 (`node` in node:24-slim) to match `solork` on home-server
 # so OAuth token refreshes written into bind-mounted ~/.claude and
 # ~/.gemini/antigravity-cli stay owned by 1000:1000 instead of root.
-RUN mkdir -p /workspace /home/claude/.gemini \
+RUN mkdir -p /workspace /home/claude/.gemini /home/claude/.local/share /home/claude/.local/state /home/claude/.cache \
     && chown -R 1000:1000 /app /workspace /home/claude
 
 USER 1000:1000
