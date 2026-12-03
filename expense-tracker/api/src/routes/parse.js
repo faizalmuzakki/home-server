@@ -19,7 +19,8 @@ async function askClaude(prompt) {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${CLAUDE_API_SECRET}`,
     },
-    body: JSON.stringify({ prompt, maxTurns: 1, systemPrompt: JSON_ONLY_SYSTEM_PROMPT }),
+    // Low effort: pulling amount/vendor/date out of a short line is extraction, not reasoning.
+    body: JSON.stringify({ prompt, maxTurns: 1, effort: 'low', systemPrompt: JSON_ONLY_SYSTEM_PROMPT }),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));

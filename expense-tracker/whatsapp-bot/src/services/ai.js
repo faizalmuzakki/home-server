@@ -19,6 +19,8 @@ async function runPrompt(system, prompt, maxTokens = 1024) {
         ? `System instructions: ${system}\n\n${prompt}`
         : prompt,
       maxTurns: 1,
+      // Medium: chat questions, summaries, translations. High spent quota for no visible gain.
+      effort: 'medium',
     }),
   });
 
