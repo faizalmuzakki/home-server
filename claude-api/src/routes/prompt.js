@@ -391,8 +391,10 @@ function describeFailure({ parsed, stderr, code, maxTurns }) {
   return `exited with code ${code}`;
 }
 
-function buildArgs({ prompt, systemPrompt, allowedTools, model, effort, maxTurns, outputFormat = 'json' }) {
-  const args = ['-p', prompt, '--output-format', outputFormat, '--dangerously-skip-permissions'];
+export function buildArgs({ prompt, systemPrompt, allowedTools, model, effort, maxTurns, outputFormat = 'json' }) {
+  // -p/--print is a boolean in Claude Code; the prompt is positional. Put it
+  // last behind `--` so a prompt that starts with a dash is never a flag.
+  const args = ['-p', '--output-format', outputFormat, '--dangerously-skip-permissions'];
 
   // The CLI rejects stream-json without --verbose ("When using --print,
   // --output-format=stream-json requires --verbose"), so /api/prompt/stream
@@ -423,6 +425,7 @@ function buildArgs({ prompt, systemPrompt, allowedTools, model, effort, maxTurns
     }
   }
 
+  args.push('--', prompt);
   return args;
 }
 
@@ -1039,20 +1042,30 @@ export function parseCmdOutput(stdout) {
   return null;
 }
 
+/**
+ * Command Code's `-p/--print [query]` takes an OPTIONAL query: a value that
+ * starts with a dash is NOT consumed as the value (verified with the real
+ * 1.91.1 CLI: `cmd -p --version` printed the version). The `=` form forces the
+ * whole prompt to be the value, even when it starts with `-`.
+ */
+export function buildCmdArgs(prompt) {
+  return [
+    `--print=${prompt}`,
+    '--output-format', 'json',
+    '--model', CMD_MODEL,
+    '--skip-onboarding',
+    '--no-auto-update',
+    '--max-turns', '1',
+  ];
+}
+
 export async function runCmdEngine({ prompt, systemPrompt, sessionId, requestId }, onSpawn = null) {
   const fullPrompt = systemPrompted(systemPrompt, prompt);
   const startedAt = Date.now();
 
   return withTempDir('cmd', async (cwd) => {
     const bin = resolveEngineBin('cmd') || defaultBin('cmd');
-    const args = [
-      '-p', fullPrompt,
-      '--output-format', 'json',
-      '--model', CMD_MODEL,
-      '--skip-onboarding',
-      '--no-auto-update',
-      '--max-turns', '1',
-    ];
+    const args = buildCmdArgs(fullPrompt);
     const env = engineEnv('cmd');
 
     log('info', { event: 'cmd_start', session_id: sessionId, request_id: requestId, model: CMD_MODEL, prompt_chars: fullPrompt.length });
@@ -1127,19 +1140,18 @@ export function parseOpencodeEvents(stdout) {
   return { text: text.trim(), counts, error, events };
 }
 
+export function buildOpencodeArgs(prompt) {
+  // `--` ends option parsing so a prompt starting with `-` stays positional.
+  return ['run', '--standalone', '--format', 'json', '-m', OPENCODE_MODEL, '--', prompt];
+}
+
 async function runOpencodeEngine({ prompt, systemPrompt, sessionId, requestId }, onSpawn = null) {
   const fullPrompt = systemPrompted(systemPrompt, prompt);
   const startedAt = Date.now();
 
   return withTempDir('opencode', async (cwd) => {
     const bin = resolveEngineBin('opencode') || defaultBin('opencode');
-    const args = [
-      'run',
-      '--standalone',
-      '--format', 'json',
-      '-m', OPENCODE_MODEL,
-      fullPrompt,
-    ];
+    const args = buildOpencodeArgs(fullPrompt);
 
     log('info', { event: 'opencode_start', session_id: sessionId, request_id: requestId, model: OPENCODE_MODEL, prompt_chars: fullPrompt.length });
     const { code, stdout, stderr, timedOut, timeoutMs } = await runChildProcess({
@@ -1206,22 +1218,28 @@ export function parseDshOutput(stdout) {
   return { final, counts, error, events };
 }
 
+export function buildDshArgs(prompt) {
+  return [
+    '--profile', 'headless',
+    '--json',
+    // The headless profile configures the workspace-write and
+    // danger-full-access presets; read-only is a sandbox mode, not a preset.
+    // The throwaway temp cwd below is the workspace either way.
+    '--permission-mode', 'workspace-write',
+    '--approval-policy', 'never',
+    // `--` keeps a prompt that starts with `-` positional.
+    '--',
+    prompt,
+  ];
+}
+
 async function runDshEngine({ prompt, systemPrompt, sessionId, requestId }, onSpawn = null) {
   const fullPrompt = systemPrompted(systemPrompt, prompt);
   const startedAt = Date.now();
 
   return withTempDir('dsh', async (cwd) => {
     const bin = resolveEngineBin('dsh') || defaultBin('dsh');
-    const args = [
-      '--profile', 'headless',
-      '--json',
-      // The headless profile configures the workspace-write and
-      // danger-full-access presets; read-only is a sandbox mode, not a preset.
-      // The throwaway temp cwd below is the workspace either way.
-      '--permission-mode', 'workspace-write',
-      '--approval-policy', 'never',
-      fullPrompt,
-    ];
+    const args = buildDshArgs(fullPrompt);
     const env = engineEnv('dsh');
 
     log('info', { event: 'dsh_start', session_id: sessionId, request_id: requestId, model: DSH_MODEL, prompt_chars: fullPrompt.length });

@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { runCmdEngine, engineEnv } from '../src/routes/prompt.js';
+import {
+  runCmdEngine,
+  engineEnv,
+  buildArgs,
+  buildCmdArgs,
+  buildOpencodeArgs,
+  buildDshArgs,
+} from '../src/routes/prompt.js';
 
 function restoreEnv(name, value) {
   if (value === undefined) delete process.env[name];
@@ -93,4 +100,28 @@ test('engineEnv is a least-privilege allowlist per engine', () => {
   } finally {
     for (const key of keys) restoreEnv(key, saved[key]);
   }
+});
+
+test('argv builders keep a flag-like prompt out of option parsing', () => {
+  const prompt = '--help';
+
+  const claude = buildArgs({ prompt, model: 'sonnet', maxTurns: 2, outputFormat: 'json' });
+  const claudeDash = claude.indexOf('--');
+  assert.ok(claudeDash >= 0, 'claude argv should contain --');
+  assert.equal(claude[claudeDash + 1], prompt);
+  assert.equal(claude.filter((arg) => arg === prompt).length, 1);
+
+  const opencode = buildOpencodeArgs(prompt);
+  assert.equal(opencode[opencode.length - 1], prompt);
+  assert.equal(opencode[opencode.length - 2], '--');
+
+  const dsh = buildDshArgs(prompt);
+  assert.equal(dsh[dsh.length - 1], prompt);
+  assert.equal(dsh[dsh.length - 2], '--');
+
+  // Command Code's -p/--print has an OPTIONAL value and does not consume a
+  // leading-dash value, so the builder forces it with --print=<prompt>.
+  const cmd = buildCmdArgs(prompt);
+  assert.equal(cmd[0], `--print=${prompt}`);
+  assert.equal(cmd.filter((arg) => arg === prompt).length, 0);
 });
