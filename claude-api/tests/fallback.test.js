@@ -61,18 +61,18 @@ test('shouldFallbackToAgy does not trigger on success or max_turns', () => {
 
 test('resolveFallbackModel defaults to high effort and appends tier', () => {
   const def = resolveFallbackModel();
-  assert.equal(def.agyModel, 'gemini-3.8-flash-high');
-  assert.equal(def.canonicalModel, 'gemini-3.8-flash');
+  assert.equal(def.agyModel, 'gemini-4-hydrogen-high');
+  assert.equal(def.canonicalModel, 'gemini-4-hydrogen');
   assert.equal(def.effort, 'high');
 
   const med = resolveFallbackModel('medium');
-  assert.equal(med.agyModel, 'gemini-3.8-flash-medium');
-  assert.equal(med.canonicalModel, 'gemini-3.8-flash');
+  assert.equal(med.agyModel, 'gemini-4-hydrogen-medium');
+  assert.equal(med.canonicalModel, 'gemini-4-hydrogen');
   assert.equal(med.effort, 'medium');
 
   const low = resolveFallbackModel('low');
-  assert.equal(low.agyModel, 'gemini-3.8-flash-low');
-  assert.equal(low.canonicalModel, 'gemini-3.8-flash');
+  assert.equal(low.agyModel, 'gemini-4-hydrogen-low');
+  assert.equal(low.canonicalModel, 'gemini-4-hydrogen');
   assert.equal(low.effort, 'low');
 });
 

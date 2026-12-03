@@ -406,7 +406,7 @@ export function isQuotaReason(reason) {
  * Effort defaults to 'high' as configured.
  */
 export function resolveFallbackModel(effort) {
-  const base = process.env.FALLBACK_MODEL || 'gemini-3.8-flash';
+  const base = process.env.FALLBACK_MODEL || 'gemini-4-hydrogen';
   const rawEffort = String(effort || process.env.DEFAULT_EFFORT || 'high').toLowerCase();
   const tier = ['low', 'medium', 'high'].includes(rawEffort)
     ? rawEffort
