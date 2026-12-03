@@ -11,6 +11,7 @@ import {
   buildOpencodeArgs,
   buildDshArgs,
   createLineDecoder,
+  streamFailureReason,
 } from '../src/routes/prompt.js';
 
 function restoreEnv(name, value) {
@@ -149,4 +150,33 @@ test('createLineDecoder keeps a multibyte character split across buffers intact'
     ...decoder.push(buffer.subarray(2)),
   ];
   assert.deepEqual(lines, ['héllo']);
+});
+
+test('streamFailureReason reads quota from the result line, not just the exit code', () => {
+  const quota = streamFailureReason({
+    lines: [
+      '{"type":"assistant","message":"partial"}',
+      '{"type":"result","is_error":true,"api_error_status":429}',
+    ],
+    stderr: '',
+    code: 1,
+  });
+  assert.equal(quota.quota, true);
+  assert.equal(quota.reason, 'api_429');
+
+  const textQuota = streamFailureReason({
+    lines: ['{"type":"result","is_error":true,"result":"You\'ve hit your limit"}'],
+    stderr: '',
+    code: 1,
+  });
+  assert.equal(textQuota.quota, true);
+  assert.equal(textQuota.reason, 'quota_limit');
+
+  const plain = streamFailureReason({
+    lines: ['{"type":"result","is_error":true,"result":"something else"}'],
+    stderr: '',
+    code: 1,
+  });
+  assert.equal(plain.quota, false);
+  assert.equal(plain.reason, 'exited with code 1');
 });

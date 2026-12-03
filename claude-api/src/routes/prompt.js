@@ -200,12 +200,14 @@ router.post('/stream', async (req, res) => {
           // event carrying `error` and a `result`, which must not reach the
           // client before the next engine answers.
           const held = [];
+          const engineLines = [];
           const send = (data) => { if (!res.writableEnded) res.write(`data: ${data}\n\n`); };
           const goLive = () => { live = true; held.splice(0).forEach(send); };
           const { code, stderr } = await streamClaudeEngine(engine, {
             prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId: req.id,
           }, {
             writeLine: (line) => {
+              engineLines.push(line);
               if (live) return send(line);
               let obj = null;
               try { obj = JSON.parse(line); } catch { /* not JSON: hold it */ }
@@ -223,8 +225,8 @@ router.post('/stream', async (req, res) => {
             return finish(0);
           }
 
-          const reason = shouldFallbackToAgy({ parsed: null, stderr, code }) || `exited with code ${code}`;
-          if (isQuotaReason(reason) || isQuotaText(reason)) {
+          const { reason, quota } = streamFailureReason({ lines: engineLines, stderr, code });
+          if (quota) {
             setEngineCooldown(engine);
             log('warn', { event: 'engine_quota_cooldown', engine, session_id: sessionId, request_id: req.id, reason });
           }
@@ -358,6 +360,27 @@ export function createLineDecoder() {
       return take(true);
     },
   };
+}
+
+/**
+ * Classifies a failed streaming Claude answer from the JSON lines it emitted.
+ * A quota failure often arrives only in the `result` event; stderr frequently
+ * says nothing more than "exited with code 1".
+ */
+export function streamFailureReason({ lines = [], stderr = '', code } = {}) {
+  let parsed = null;
+  for (const line of lines) {
+    if (typeof line !== 'string' || !line.trim().startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (obj?.type === 'result') parsed = obj;
+    } catch {
+      // Not JSON (or a partial line); the result event is all we need.
+    }
+  }
+
+  const reason = shouldFallbackToAgy({ parsed, stderr, code }) || `exited with code ${code}`;
+  return { reason, quota: isQuotaReason(reason) || isQuotaText(reason) };
 }
 
 /**
