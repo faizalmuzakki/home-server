@@ -1075,6 +1075,10 @@ async function runDshEngine({ prompt, systemPrompt, sessionId, requestId }) {
       ...cliEnv(),
       DSH_TELEMETRY_MODE: 'DISABLED',
       DSH_HOME: '/home/claude/.local/share/dsh-home',
+      // dsh's native-addon loader copies its .node into os.tmpdir() and loads
+      // it from there; /tmp is a noexec tmpfs here ("failed to map segment").
+      // Load it in place from the image instead.
+      NARB_DISABLE_NATIVE_CACHE: '1',
     };
     if (process.env.DEEPSEEK_API_KEY) env.DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
 
