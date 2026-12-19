@@ -4,12 +4,12 @@ services:
     container_name: adguard
     restart: unless-stopped
     ports:
-      - "53:53/tcp"
-      - "53:53/udp"
+      - "0.0.0.0:53:53/tcp"  # IPv4 only
+      - "0.0.0.0:53:53/udp"
       - "127.0.0.1:3001:3000/tcp"  # Initial setup UI
       - "127.0.0.1:8080:80/tcp"    # Admin panel (after setup)
       # - "443:443/tcp"  # DNS-over-HTTPS (disabled - Traefik uses 443)
-      - "853:853/tcp"    # DNS-over-TLS
+      - "0.0.0.0:853:853/tcp"    # DNS-over-TLS
     volumes:
       - ./work:/opt/adguardhome/work
       - ./conf:/opt/adguardhome/conf

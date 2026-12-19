@@ -6,8 +6,8 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      - "80:80"
-      - "443:443"
+      - "0.0.0.0:80:80"  # IPv4 only
+      - "0.0.0.0:443:443"
       - "127.0.0.1:8888:8888"  # Tunnel entrypoint for Cloudflare
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
