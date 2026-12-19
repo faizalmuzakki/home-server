@@ -208,6 +208,13 @@ async function startBot() {
     console.log('🔄 Connection update:', JSON.stringify(update, null, 2));
     const { connection, lastDisconnect, qr } = update;
 
+    // Baileys 6.7.9 buffers ALL messages after a fresh pairing until the phone shares its app state
+    // sync key, and waits forever when that key never comes (19 Dec 2026). We don't use that sync.
+    if (update.receivedPendingNotifications && !state.creds.myAppStateKeyId) {
+      const released = sock.ev.flush();
+      console.log(`📬 No app state key from the phone; message buffer released: ${released}`);
+    }
+
     if (qr) {
       lastQrAt = Date.now();
       console.log('\n📱 Scan this QR code with WhatsApp:\n');
