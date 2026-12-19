@@ -37,7 +37,18 @@ function setStatus(newStatus) {
 // ============================================
 const HEALTH_PORT = parseInt(process.env.HEALTH_PORT || '3001', 10);
 
+// /live is for Docker's healthcheck (autoheal restarts the bot when it fails): a restart cannot
+// help while a fresh QR waits for a scan, it only throws that QR away. /health stays 503 for Kuma.
+const QR_FRESH_MS = 5 * 60_000;
+let lastQrAt = 0;
+
 const healthServer = http.createServer((req, res) => {
+  if (req.method === 'GET' && req.url === '/live') {
+    const live = botStatus === 'connected' || Date.now() - lastQrAt < QR_FRESH_MS;
+    res.writeHead(live ? 200 : 503);
+    res.end(live ? 'ok' : botStatus);
+    return;
+  }
   if (req.method === 'GET' && req.url === '/health') {
     const isHealthy = botStatus === 'connected';
     const statusCode = isHealthy ? 200 : 503;
@@ -173,6 +184,7 @@ function startSchedulers(sock) {
 }
 
 async function startBot() {
+  lastDiscordQrAt = 0; // each round's first QR lives 60s, later ones 20s: always post the first
   setStatus('connecting');
   initDatabase();
 
@@ -197,7 +209,15 @@ async function startBot() {
     console.log('🔄 Connection update:', JSON.stringify(update, null, 2));
     const { connection, lastDisconnect, qr } = update;
 
+    // Baileys 6.7.9 buffers ALL messages after a fresh pairing until the phone shares its app state
+    // sync key, and waits forever when that key never comes (19 Dec 2026). We don't use that sync.
+    if (update.receivedPendingNotifications && !state.creds.myAppStateKeyId) {
+      const released = sock.ev.flush();
+      console.log(`📬 No app state key from the phone; message buffer released: ${released}`);
+    }
+
     if (qr) {
+      lastQrAt = Date.now();
       console.log('\n📱 Scan this QR code with WhatsApp:\n');
       qrcode.generate(qr, { small: true });
 
@@ -233,7 +253,6 @@ async function startBot() {
         } catch (err) {
           console.error('Failed to clear auth_info:', err?.message ?? err);
         }
-        lastDiscordQrAt = 0;
         setTimeout(() => startBot(), 3000);
       } else {
         setStatus('disconnected');
