@@ -37,7 +37,18 @@ function setStatus(newStatus) {
 // ============================================
 const HEALTH_PORT = parseInt(process.env.HEALTH_PORT || '3001', 10);
 
+// /live is for Docker's healthcheck (autoheal restarts the bot when it fails): a restart cannot
+// help while a fresh QR waits for a scan, it only throws that QR away. /health stays 503 for Kuma.
+const QR_FRESH_MS = 5 * 60_000;
+let lastQrAt = 0;
+
 const healthServer = http.createServer((req, res) => {
+  if (req.method === 'GET' && req.url === '/live') {
+    const live = botStatus === 'connected' || Date.now() - lastQrAt < QR_FRESH_MS;
+    res.writeHead(live ? 200 : 503);
+    res.end(live ? 'ok' : botStatus);
+    return;
+  }
   if (req.method === 'GET' && req.url === '/health') {
     const isHealthy = botStatus === 'connected';
     const statusCode = isHealthy ? 200 : 503;
@@ -198,6 +209,7 @@ async function startBot() {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
+      lastQrAt = Date.now();
       console.log('\n📱 Scan this QR code with WhatsApp:\n');
       qrcode.generate(qr, { small: true });
 
