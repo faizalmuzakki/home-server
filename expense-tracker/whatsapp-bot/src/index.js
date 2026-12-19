@@ -184,6 +184,7 @@ function startSchedulers(sock) {
 }
 
 async function startBot() {
+  lastDiscordQrAt = 0; // each round's first QR lives 60s, later ones 20s: always post the first
   setStatus('connecting');
   initDatabase();
 
@@ -252,7 +253,6 @@ async function startBot() {
         } catch (err) {
           console.error('Failed to clear auth_info:', err?.message ?? err);
         }
-        lastDiscordQrAt = 0;
         setTimeout(() => startBot(), 3000);
       } else {
         setStatus('disconnected');
