@@ -29,8 +29,10 @@ frontend dockerfrontend
     acl restart path -m reg ^(/v[0-9.]+)?/containers/[a-zA-Z0-9_.-]+/restart$
     # Same list as RESTART_BLACKLIST in serverInfo.js.
     acl protected path -m reg /containers/(palu-gada-bot|palu-gada-socket-proxy|mongodb|traefik|cloudflared)/
+    # By name only: an ID (all hex, any length) would miss the list above.
+    acl by_id path -m reg /containers/[0-9a-fA-F]+/restart$
 
     http-request allow if METH_GET read
-    http-request allow if METH_POST restart !protected
+    http-request allow if METH_POST restart !protected !by_id
     http-request deny
     default_backend dockerbackend

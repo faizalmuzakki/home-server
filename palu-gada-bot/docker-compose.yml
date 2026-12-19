@@ -1,6 +1,7 @@
 services:
   socket-proxy:
-    image: tecnativa/docker-socket-proxy:latest
+    # Pinned: the config below replaces the image's own template.
+    image: tecnativa/docker-socket-proxy@sha256:411fc62cb99f22a1f50d65d8afee6d8c45de5924fa716d1897bcadb5b8bbe19f
     container_name: palu-gada-socket-proxy
     restart: unless-stopped
     volumes:
