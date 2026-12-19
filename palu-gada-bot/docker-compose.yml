@@ -5,19 +5,8 @@ services:
     restart: unless-stopped
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-    environment:
-      # Allow read operations + start/stop/exec for docker compose management
-      - CONTAINERS=1
-      - IMAGES=1
-      - NETWORKS=1
-      - VOLUMES=1
-      - INFO=1
-      - SYSTEM=1
-      - EXEC=1
-      - POST=1
-      - ALLOW_START=1
-      - ALLOW_STOP=1
-      - ALLOW_RESTARTS=1
+      # What the bot may ask Docker: read a few endpoints, restart a container.
+      - ./socket-proxy.cfg.template:/usr/local/etc/haproxy/haproxy.cfg.template:ro
     security_opt:
       - no-new-privileges:true
     networks:
@@ -77,8 +66,6 @@ services:
       - ./data:/app/data
       # Optional: persist logs
       - ./logs:/app/logs
-      # Mount host repo for git operations via shell channel
-      - /home/solork/Projects/home-server:/host-repo
     # Resource limits
     deploy:
       resources:

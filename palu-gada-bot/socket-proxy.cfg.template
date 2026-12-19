@@ -1,0 +1,36 @@
+# Template for tecnativa/docker-socket-proxy, replacing the image's own, which can
+# only allow whole API sections. This list is exactly what src/utils/serverInfo.js
+# calls; a new call there needs a line here.
+global
+    log stdout format raw daemon "${LOG_LEVEL}"
+    maxconn 4000
+
+defaults
+    mode http
+    log global
+    option httplog
+    option dontlognull
+    option http-server-close
+    timeout http-request 10s
+    timeout queue 1m
+    timeout connect 10s
+    timeout client 10m
+    timeout server 10m
+    timeout http-keep-alive 10s
+
+backend dockerbackend
+    server dockersocket $SOCKET_PATH
+
+frontend dockerfrontend
+    bind ${BIND_CONFIG}
+
+    acl read   path -m reg ^(/v[0-9.]+)?/(_ping|version|info|system/df|containers/json)$
+    acl read   path -m reg ^(/v[0-9.]+)?/containers/[a-zA-Z0-9_.-]+/(stats|logs)$
+    acl restart path -m reg ^(/v[0-9.]+)?/containers/[a-zA-Z0-9_.-]+/restart$
+    # Same list as RESTART_BLACKLIST in serverInfo.js.
+    acl protected path -m reg /containers/(palu-gada-bot|palu-gada-socket-proxy|mongodb|traefik|cloudflared)/
+
+    http-request allow if METH_GET read
+    http-request allow if METH_POST restart !protected
+    http-request deny
+    default_backend dockerbackend
