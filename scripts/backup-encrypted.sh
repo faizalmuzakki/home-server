@@ -11,6 +11,7 @@
 
 set -euo pipefail
 umask 077
+[ "$(id -u)" -ne 0 ] || { echo "Run as the normal user, not root." >&2; exit 1; }
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 BACKUP_DIR="${BACKUP_DIR:-/data/backups/daily}"
@@ -41,15 +42,19 @@ finish() {
 trap finish EXIT
 
 STEP="read config"
+# Default: the Discord address the deploy webhook already uses. Read first, so a
+# broken config can still be reported.
+DEFAULT_DISCORD="$(sed -n 's/^DISCORD_WEBHOOK_URL=//p' "$REPO_DIR/webhook/.env" 2>/dev/null | tail -1 | tr -d "\"'")" || true
+DISCORD_WEBHOOK_URL="$DEFAULT_DISCORD"
 # shellcheck disable=SC1090
 source "$CONFIG"
-# Default: the Discord address the deploy webhook already uses.
-: "${DISCORD_WEBHOOK_URL:=$(sed -n 's/^DISCORD_WEBHOOK_URL=//p' "$REPO_DIR/webhook/.env" 2>/dev/null | tail -1 | tr -d "\"'")}"
+: "${DISCORD_WEBHOOK_URL:=$DEFAULT_DISCORD}"
 : "${AGE_RECIPIENT:?AGE_RECIPIENT is not set in $CONFIG}"
 
 mkdir -p "$BACKUP_DIR"
 exec 9>"$BACKUP_DIR/.lock"
 flock -n 9 || { STEP="another backup is running"; exit 1; }
+rm -rf "$BACKUP_DIR"/.stage.* "$BACKUP_DIR"/*.part # left by a power cut
 STAGE="$(mktemp -d "$BACKUP_DIR/.stage.XXXXXX")"
 
 # A plain copy of a live SQLite file can be torn, so use SQLite's own backup.
@@ -90,8 +95,8 @@ STEP="pack and encrypt"
 OUT="$BACKUP_DIR/home-server-$(date +%Y%m%d-%H%M%S).tar.gz.age"
 tar czf - -C "$STAGE" . | age -r "$AGE_RECIPIENT" >"$OUT.part"
 mv "$OUT.part" "$OUT"
-SIZE="$(stat -c %s "$OUT")"
-log "Written: $OUT ($((SIZE / 1024 / 1024)) MB)"
+SIZE="$(du -h "$OUT" | cut -f1)"
+log "Written: $OUT ($SIZE)"
 
 # Keep by count, not by age: if backups stop, the last good ones stay.
 STEP="remove old backups"
@@ -103,11 +108,17 @@ if [ -n "${R2_BUCKET_URL:-}" ]; then
         curl -sf --retry 3 --aws-sigv4 "aws:amz:auto:s3" \
             -K <(printf 'user = "%s:%s"\n' "$R2_ACCESS_KEY_ID" "$R2_SECRET_ACCESS_KEY") "$@"
     }
-    URL="${R2_BUCKET_URL%/}/$(basename "$OUT")"
-    r2 -m 3600 -T "$OUT" "$URL" >/dev/null
-    REMOTE="$(r2 -m 60 -I "$URL" | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}')"
-    [ "$REMOTE" = "$SIZE" ] || { STEP="R2 size check (here $SIZE, there ${REMOTE:-none})"; exit 1; }
-    log "Copied to R2"
+    r2_size() { r2 -m 60 -I "$1" | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}'; }
+    # Every kept file, not only today's: a failed upload is made up the next day.
+    for f in "$BACKUP_DIR"/home-server-*.tar.gz.age; do
+        url="${R2_BUCKET_URL%/}/$(basename "$f")"
+        size="$(stat -c %s "$f")"
+        [ "$(r2_size "$url" || true)" = "$size" ] && continue
+        r2 -m 3600 -T "$f" "$url" >/dev/null
+        there="$(r2_size "$url")"
+        [ "$there" = "$size" ] || { STEP="R2 size check (here $size, there ${there:-none})"; exit 1; }
+        log "Copied to R2: $(basename "$f")"
+    done
     OFFSITE="yes"
 else
     log "R2 not configured, local copy only"
@@ -117,7 +128,7 @@ fi
 # Sunday sign of life, so silence is noticed.
 if [ "$(date +%u)" = 7 ]; then
     COUNT="$(find "$BACKUP_DIR" -maxdepth 1 -name 'home-server-*.tar.gz.age' | wc -l)"
-    notify "Backups OK" "$COUNT kept here, newest $((SIZE / 1024 / 1024)) MB, offsite copy: $OFFSITE" 3066993
+    notify "Backups OK" "$COUNT kept here, newest $SIZE, offsite copy: $OFFSITE" 3066993
 fi
 STEP="done"
 log "Backup complete"
