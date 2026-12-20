@@ -17,13 +17,15 @@ REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 BACKUP_DIR="${BACKUP_DIR:-/data/backups/daily}"
 CONFIG="${BACKUP_CONFIG:-$REPO_DIR/scripts/.env.backup}"
 KEEP=14
+# A run right after boot can be faster than the network.
+RETRY=(--retry 5 --retry-delay 20 --retry-all-errors)
 
 log() { echo "[$(date '+%F %T')] $*"; }
 
 notify() { # title, text, colour
     [ -n "${DISCORD_WEBHOOK_URL:-}" ] || return 0
     jq -nc --arg t "$1" --arg d "$2" --argjson c "$3" '{embeds:[{title:$t,description:$d,color:$c}]}' |
-        curl -sf -m 20 -H 'Content-Type: application/json' -d @- \
+        curl -sf -m 200 "${RETRY[@]}" -H 'Content-Type: application/json' -d @- \
             -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK_URL") >/dev/null || log "Discord message failed"
 }
 
@@ -51,6 +53,7 @@ source "$CONFIG"
 : "${DISCORD_WEBHOOK_URL:=$DEFAULT_DISCORD}"
 : "${AGE_RECIPIENT:?AGE_RECIPIENT is not set in $CONFIG}"
 
+STEP="prepare $BACKUP_DIR"
 mkdir -p "$BACKUP_DIR"
 exec 9>"$BACKUP_DIR/.lock"
 flock -n 9 || { STEP="another backup is running"; exit 1; }
@@ -105,7 +108,7 @@ find "$BACKUP_DIR" -maxdepth 1 -name 'home-server-*.tar.gz.age' | sort | head -n
 STEP="copy to R2"
 if [ -n "${R2_BUCKET_URL:-}" ]; then
     r2() {
-        curl -sf --retry 3 --aws-sigv4 "aws:amz:auto:s3" \
+        curl -sf --aws-sigv4 "aws:amz:auto:s3" \
             -K <(printf 'user = "%s:%s"\n' "$R2_ACCESS_KEY_ID" "$R2_SECRET_ACCESS_KEY") "$@"
     }
     r2_size() { r2 -m 60 -I "$1" | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}'; }
@@ -114,7 +117,7 @@ if [ -n "${R2_BUCKET_URL:-}" ]; then
         url="${R2_BUCKET_URL%/}/$(basename "$f")"
         size="$(stat -c %s "$f")"
         [ "$(r2_size "$url" || true)" = "$size" ] && continue
-        r2 -m 3600 -T "$f" "$url" >/dev/null
+        r2 -m 3600 "${RETRY[@]}" -T "$f" "$url" >/dev/null
         there="$(r2_size "$url")"
         [ "$there" = "$size" ] || { STEP="R2 size check (here $size, there ${there:-none})"; exit 1; }
         log "Copied to R2: $(basename "$f")"
