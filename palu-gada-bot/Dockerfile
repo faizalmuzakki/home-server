@@ -42,7 +42,7 @@ RUN --mount=type=cache,target=/root/.npm \
 COPY . .
 
 # Create non-root user for security
-# uid 1000 matches the host owner of the bind-mounted ./data and /host-repo;
+# uid 1000 matches the host owner of the bind-mounted ./data and ./logs;
 # node:24-slim already holds 1000 for its `node` user, so drop that one first.
 # Add to docker group (GID 999 typically, will be overridden by socket's group at runtime)
 RUN groupadd -g 999 docker || true && \

@@ -16,8 +16,10 @@ const MAX_CONCURRENT = parseInt(process.env.MAX_CONCURRENT || '3', 10);
 // Engine chain, in order. Each engine gets its own quota cooldown so a limit on
 // one subscription/host does not park every other engine behind the 6-14s CLI
 // boot penalty.
-const DEFAULT_ENGINE_CHAIN = ['cl', 'cls', 'agy', 'cmd', 'opencode', 'dsh'];
-const KNOWN_ENGINES = new Set(DEFAULT_ENGINE_CHAIN);
+// Only the engines that buildArgs limits to web search. The others need their own
+// login mounted and ENGINE_CHAIN set.
+const DEFAULT_ENGINE_CHAIN = ['cl', 'cls'];
+const KNOWN_ENGINES = new Set(['cl', 'cls', 'agy', 'cmd', 'opencode', 'dsh']);
 const SUB_CLAUDE_CONFIG_DIR = '/home/claude/.claude-sub';
 
 const CMD_MODEL = 'z-ai/glm-5.3-flash';
@@ -81,11 +83,11 @@ export function nextEngines(chain, cooldowns, now = Date.now()) {
  * POST /api/prompt
  * Send a prompt to the engine chain and get a JSON response.
  *
- * Body: { prompt: string, systemPrompt?: string, workdir?: string, allowedTools?: string[], model?: string, effort?: string, maxTurns?: number }
+ * Body: { prompt: string, systemPrompt?: string, model?: string, effort?: string, maxTurns?: number }
  * Response: { id, result, duration_ms }
  */
 router.post('/', async (req, res) => {
-  const { prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns } = req.body;
+  const { prompt, systemPrompt, model, effort, maxTurns } = req.body;
 
   if (!prompt || typeof prompt !== 'string') {
     return res.status(400).json({ error: 'prompt is required and must be a string' });
@@ -100,7 +102,7 @@ router.post('/', async (req, res) => {
   activeSessions.set(sessionId, Date.now());
 
   try {
-    const result = await runEngineChain({ prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId: req.id });
+    const result = await runEngineChain({ prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId: req.id });
     res.json({ id: sessionId, result, duration_ms: Date.now() - activeSessions.get(sessionId) });
   } catch (err) {
     res.status(500).json({ id: sessionId, error: err.message });
@@ -113,10 +115,10 @@ router.post('/', async (req, res) => {
  * POST /api/prompt/stream
  * Send a prompt to the engine chain and stream the response as SSE.
  *
- * Body: { prompt: string, systemPrompt?: string, workdir?: string, allowedTools?: string[], model?: string, effort?: string, maxTurns?: number }
+ * Body: { prompt: string, systemPrompt?: string, model?: string, effort?: string, maxTurns?: number }
  */
 router.post('/stream', async (req, res) => {
-  const { prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns } = req.body;
+  const { prompt, systemPrompt, model, effort, maxTurns } = req.body;
 
   if (!prompt || typeof prompt !== 'string') {
     return res.status(400).json({ error: 'prompt is required and must be a string' });
@@ -204,7 +206,7 @@ router.post('/stream', async (req, res) => {
           const send = (data) => { if (!res.writableEnded) res.write(`data: ${data}\n\n`); };
           const goLive = () => { live = true; held.splice(0).forEach(send); };
           const { code, stderr } = await streamClaudeEngine(engine, {
-            prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId: req.id,
+            prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId: req.id,
           }, {
             writeLine: (line) => {
               engineLines.push(line);
@@ -242,7 +244,7 @@ router.post('/stream', async (req, res) => {
         }
 
         const result = await runExternalEngine(engine, {
-          prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId: req.id,
+          prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId: req.id,
         }, failures[0]?.reason, (proc) => { currentProc = proc; });
         currentProc = null;
         if (aborted) return;
@@ -391,6 +393,19 @@ export function streamFailureReason({ lines = [], stderr = '', code } = {}) {
  */
 const CHILD_ENV_KEYS = ['PATH', 'HOME', 'TZ', 'LANG', 'TERM'];
 
+/**
+ * Long-lived token (`claude setup-token`) of one login, mounted read-only.
+ * Empty when the file is missing: the CLI then fails auth and the chain moves on.
+ */
+export function claudeToken(engine) {
+  const dir = process.env.CLAUDE_TOKEN_DIR || '/run/claude-tokens';
+  try {
+    return fs.readFileSync(path.join(dir, engine), 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
 function baseEnv() {
   const env = { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' };
   for (const key of CHILD_ENV_KEYS) {
@@ -401,8 +416,8 @@ function baseEnv() {
 
 /**
  * The exact environment one engine needs.
- *  - cl: nothing extra (and no CLAUDE_CONFIG_DIR)
- *  - cls: the second account's config dir
+ *  - cl: its long-lived token (and no CLAUDE_CONFIG_DIR)
+ *  - cls: the second account's token and config dir
  *  - agy: its mounted state dir; GEMINI_API_KEY only when the operator uses one
  *  - cmd: Command Code's non-interactive/no-telemetry switches
  *  - opencode: nothing extra (HOME covers its data/config paths)
@@ -412,9 +427,11 @@ export function engineEnv(engine) {
   const env = baseEnv();
   switch (engine) {
     case 'cl':
+      env.CLAUDE_CODE_OAUTH_TOKEN = claudeToken('cl');
       break;
     case 'cls':
       env.CLAUDE_CONFIG_DIR = SUB_CLAUDE_CONFIG_DIR;
+      env.CLAUDE_CODE_OAUTH_TOKEN = claudeToken('cls');
       break;
     case 'agy':
       if (process.env.GEMINI_API_KEY) env.GEMINI_API_KEY = process.env.GEMINI_API_KEY;
@@ -459,10 +476,20 @@ function describeFailure({ parsed, stderr, code, maxTurns }) {
   return `exited with code ${code}`;
 }
 
-export function buildArgs({ prompt, systemPrompt, allowedTools, model, effort, maxTurns, outputFormat = 'json' }) {
+export function buildArgs({ prompt, systemPrompt, model, effort, maxTurns, outputFormat = 'json' }) {
   // -p/--print is a boolean in Claude Code; the prompt is positional. Put it
   // last behind `--` so a prompt that starts with a dash is never a flag.
-  const args = ['-p', '--output-format', outputFormat, '--dangerously-skip-permissions'];
+  //
+  // Web search is the only tool: no shell, files, MCP servers or user settings.
+  // The caller cannot widen this.
+  const args = [
+    '-p', '--output-format', outputFormat,
+    '--tools', 'WebSearch',
+    '--allowedTools', 'WebSearch',
+    '--strict-mcp-config',
+    '--setting-sources', '',
+    '--no-session-persistence',
+  ];
 
   // The CLI rejects stream-json without --verbose ("When using --print,
   // --output-format=stream-json requires --verbose"), so /api/prompt/stream
@@ -486,12 +513,6 @@ export function buildArgs({ prompt, systemPrompt, allowedTools, model, effort, m
   }
 
   args.push('--max-turns', String(resolveMaxTurns(maxTurns)));
-
-  if (allowedTools && Array.isArray(allowedTools)) {
-    for (const tool of allowedTools) {
-      args.push('--allowedTools', tool);
-    }
-  }
 
   args.push('--', prompt);
   return args;
@@ -591,7 +612,7 @@ function logEngineUnavailable(engine) {
  * Walks the chain in order and returns the first engine's result. Failures are
  * collected into one error so the caller can see why every engine gave up.
  */
-async function runEngineChain({ prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId }) {
+async function runEngineChain({ prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId }) {
   const chain = parseEngineChain(process.env.ENGINE_CHAIN);
   const runnable = new Set(nextEngines(chain, engineCooldowns, Date.now()));
   const failures = [];
@@ -613,8 +634,8 @@ async function runEngineChain({ prompt, systemPrompt, workdir, allowedTools, mod
 
     try {
       const result = engine === 'cl' || engine === 'cls'
-        ? await runClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId })
-        : await runExternalEngine(engine, { prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId }, failures[0]?.reason);
+        ? await runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId })
+        : await runExternalEngine(engine, { prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId }, failures[0]?.reason);
       return decorateResult(engine, result, failures);
     } catch (err) {
       const quota = isEngineQuotaError(err);
@@ -685,7 +706,6 @@ function runExternalEngine(engine, params, reason, onSpawn = null) {
         prompt: params.prompt,
         systemPrompt: params.systemPrompt,
         effort: params.effort,
-        workdir: params.workdir,
         sessionId: params.sessionId,
         requestId: params.requestId,
         reason,
@@ -706,13 +726,13 @@ function runExternalEngine(engine, params, reason, onSpawn = null) {
  * Runs `cl` or `cls` in JSON mode. The two engines share the code; only the
  * child environment differs.
  */
-function runClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId }, onSpawn = null) {
+function runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId }, onSpawn = null) {
   return new Promise((resolve, reject) => {
     const resolvedEffort = effort || process.env.DEFAULT_EFFORT || 'high';
     const startedAt = Date.now();
     const resolvedModel = resolveModel(model);
     const resolvedMaxTurns = resolveMaxTurns(maxTurns);
-    const args = buildArgs({ prompt, systemPrompt, allowedTools, model, effort: resolvedEffort, maxTurns });
+    const args = buildArgs({ prompt, systemPrompt, model, effort: resolvedEffort, maxTurns });
     const bin = resolveEngineBin(engine) || defaultBin(engine);
 
     log('info', { event: 'cli_start', engine, mode: 'json', session_id: sessionId, request_id: requestId, model: resolvedModel, max_turns: resolvedMaxTurns, prompt_chars: prompt.length });
@@ -720,7 +740,7 @@ function runClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTools, 
     const proc = spawn(bin, args, {
       detached: true,
       env: engineEnv(engine),
-      cwd: workdir || '/tmp',
+      cwd: '/tmp',
       // Close stdin — the CLI otherwise prints a "no stdin data received in 3s"
       // warning to stderr and adds a 3s startup delay.
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -833,11 +853,11 @@ function runClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTools, 
  * with the exit code so the caller can walk to the next engine. Non-Claude
  * engines are non-streaming runners; their result is emitted as one SSE event.
  */
-function streamClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTools, model, effort, maxTurns, sessionId, requestId }, { writeLine, writeEvent }, onSpawn) {
+function streamClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId }, { writeLine, writeEvent }, onSpawn) {
   return new Promise((resolve, reject) => {
     const resolvedModel = resolveModel(model);
     const resolvedMaxTurns = resolveMaxTurns(maxTurns);
-    const args = buildArgs({ prompt, systemPrompt, allowedTools, model, effort, maxTurns, outputFormat: 'stream-json' });
+    const args = buildArgs({ prompt, systemPrompt, model, effort, maxTurns, outputFormat: 'stream-json' });
     const bin = resolveEngineBin(engine) || defaultBin(engine);
     log('info', { event: 'cli_start', mode: 'stream', engine, session_id: sessionId, request_id: requestId, model: resolvedModel, max_turns: resolvedMaxTurns, prompt_chars: prompt.length });
 
@@ -846,7 +866,7 @@ function streamClaudeEngine(engine, { prompt, systemPrompt, workdir, allowedTool
       proc = spawn(bin, args, {
         detached: true,
         env: engineEnv(engine),
-        cwd: workdir || '/tmp',
+        cwd: '/tmp',
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (err) {
@@ -1480,7 +1500,7 @@ export function parseAgyJson(stdout) {
  * Invokes the Antigravity CLI as a fallback engine using Gemini.
  * Enables browsing and web grounding via --dangerously-skip-permissions.
  */
-export function runAgyFallback({ prompt, systemPrompt, effort, workdir, sessionId, requestId, reason, onSpawn = null }) {
+export function runAgyFallback({ prompt, systemPrompt, effort, sessionId, requestId, reason, onSpawn = null }) {
   return new Promise((resolve, reject) => {
     const { agyModel, canonicalModel, effort: resolvedEffort } = resolveFallbackModel(effort);
     const agyBin = process.env.AGY_BIN || 'agy';
@@ -1513,7 +1533,7 @@ export function runAgyFallback({ prompt, systemPrompt, effort, workdir, sessionI
     const proc = spawn(agyBin, args, {
       detached: true,
       env: engineEnv('agy'),
-      cwd: workdir || '/tmp',
+      cwd: '/tmp',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     if (onSpawn) onSpawn(proc);

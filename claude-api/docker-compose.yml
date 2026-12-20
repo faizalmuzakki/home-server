@@ -18,47 +18,17 @@ services:
       - MAX_CONCURRENT=${MAX_CONCURRENT:-3}
       - NODE_OPTIONS=--max-old-space-size=256
       - HOME=/home/claude
-      # Free Gemini fallback via host-mounted Antigravity (agy) CLI when the
-      # Claude Code CLI hits weekly or session usage limits (429) or auth fails.
-      - AGY_BIN=/host-local-bin/agy
-      - FALLBACK_MODEL=${FALLBACK_MODEL:-gemini-4-hydrogen}
       - DEFAULT_EFFORT=${DEFAULT_EFFORT:-high}
-      # Fallback chain, in order. A missing binary is skipped; a quota failure
-      # only cools down the engine that hit it.
-      - ENGINE_CHAIN=${ENGINE_CHAIN:-cl,cls,agy,cmd,opencode,dsh}
+      # Engines in order; a quota failure moves on to the next.
+      - ENGINE_CHAIN=${ENGINE_CHAIN:-cl,cls}
       - ENGINE_TIMEOUT_MS=${ENGINE_TIMEOUT_MS:-120000}
-      # DeepSeek Harness (dsh). Empty is fine: dsh then fails auth and the walk
-      # moves on to the next engine.
-      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
-      # opencode-ai@2.0.26 is not on npm, so OpenCode runs from the host-mounted
-      # binary below.
-      - OPENCODE_BIN=/host-opencode-bin/opencode
     volumes:
-      - workspace:/workspace:rw
-      # rw (running as 1000:1000) so the CLI can write refreshed OAuth tokens
-      # back to .credentials.json instead of 401-looping once the 8h access
-      # token expires.
-      - /home/solork/.claude:/home/claude/.claude:rw
-      # Claude Code CLI stores OAuth account metadata + migration state in
-      # $HOME/.claude.json (separate from .claude/.credentials.json).
-      - /home/solork/.claude.json:/home/claude/.claude.json:rw
-      # Host ~/.local/bin mounted ro to access `agy` without single-file inode
-      # pinning issues when agy auto-updates on the host.
-      - /home/solork/.local/bin:/host-local-bin:ro
-      # Antigravity CLI state and OAuth credentials.
-      - /home/solork/.gemini/antigravity-cli:/home/claude/.gemini/antigravity-cli:rw
-      # Second Claude subscription. CLAUDE_CONFIG_DIR=/home/claude/.claude-sub
-      # makes the CLI keep .claude.json inside this dir, so one mount covers it.
-      - /home/solork/.claude-sub:/home/claude/.claude-sub:rw
-      # Command Code auth/state (cmd).
-      - /home/solork/.commandcode:/home/claude/.commandcode:rw
-      # OpenCode state: a fresh DB holding only the OpenCode Go login (no
-      # config mount: the bot runs with OpenCode's defaults).
-      - /home/solork/.local/share/opencode:/home/claude/.local/share/opencode:rw
-      # DeepSeek Harness sessions/profile state.
-      - /home/solork/.local/share/dsh-home:/home/claude/.local/share/dsh-home:rw
-      # OpenCode binary: not installable from npm at the pinned version.
-      - /home/solork/.opencode/bin:/host-opencode-bin:ro
+      # The only host files this container sees: one long-lived token per login
+      # (`claude setup-token`), read-only. Do not mount ~/.claude here. After
+      # replacing a token file, recreate the container (a file mount keeps the
+      # old one).
+      - /home/solork/.claude/.long-lived-token:/run/claude-tokens/cl:ro
+      - /home/solork/.claude-sub/.long-lived-token:/run/claude-tokens/cls:ro
     ports:
       - "127.0.0.1:3100:3100"
     networks:
@@ -76,9 +46,6 @@ services:
         reservations:
           cpus: '0.25'
           memory: 128M
-
-volumes:
-  workspace:
 
 networks:
   traefik-public:

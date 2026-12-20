@@ -8,7 +8,7 @@ import {
   parseDshOutput,
 } from '../src/routes/prompt.js';
 
-const DEFAULT_CHAIN = ['cl', 'cls', 'agy', 'cmd', 'opencode', 'dsh'];
+const DEFAULT_CHAIN = ['cl', 'cls'];
 
 test('parseEngineChain defaults when the env var is unset or empty', () => {
   assert.deepEqual(parseEngineChain(undefined), DEFAULT_CHAIN);
@@ -50,7 +50,7 @@ test('nextEngines accepts a Map and returns the whole chain with no cooldowns', 
   assert.deepEqual(nextEngines(DEFAULT_CHAIN, new Map(), now), DEFAULT_CHAIN);
 
   const map = new Map([['cmd', now + 1]]);
-  assert.deepEqual(nextEngines(DEFAULT_CHAIN, map, now), ['cl', 'cls', 'agy', 'opencode', 'dsh']);
+  assert.deepEqual(nextEngines(['cl', 'cmd', 'dsh'], map, now), ['cl', 'dsh']);
 });
 
 test('parseCmdOutput reads the final {"type":"result"} line', () => {

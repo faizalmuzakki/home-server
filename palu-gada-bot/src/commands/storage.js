@@ -54,41 +54,17 @@ function parseDf(raw) {
     return rows;
 }
 
-/**
- * Parse `du -sh` output into [{size, path}] sorted by the raw output order.
- */
-function parseDu(raw) {
-    return raw.trim().split('\n')
-        .filter(l => l.includes('\t') || l.match(/^\S+\s+\S/))
-        .map(l => {
-            const parts = l.trim().split(/\t|\s{2,}/);
-            return { size: parts[0], path: parts.slice(1).join(' ').replace('/host-repo/', '') };
-        })
-        .filter(r => r.size && r.path);
-}
-
 export default {
     data: new SlashCommandBuilder()
         .setName('storage')
-        .setDescription('Check server disk usage and directory sizes (admin only)')
+        .setDescription('Check server disk usage (admin only)')
         .addSubcommand(sub =>
             sub.setName('all')
-                .setDescription('Show disk usage + top directories (default view)')
+                .setDescription('Show disk usage with a warning at 90% (default view)')
         )
         .addSubcommand(sub =>
             sub.setName('disk')
                 .setDescription('Show raw disk usage for all filesystems (df -h)')
-        )
-        .addSubcommand(sub =>
-            sub.setName('dirs')
-                .setDescription('Show top directories by size inside the home-server repo')
-                .addIntegerOption(opt =>
-                    opt.setName('depth')
-                        .setDescription('Subdirectory depth to scan (default: 1)')
-                        .setRequired(false)
-                        .setMinValue(1)
-                        .setMaxValue(3)
-                )
         ),
 
     async execute(interaction) {
@@ -103,9 +79,6 @@ export default {
         try {
             if (sub === 'disk') {
                 await handleDisk(interaction);
-            } else if (sub === 'dirs') {
-                const depth = interaction.options.getInteger('depth') ?? 1;
-                await handleDirs(interaction, depth);
             } else {
                 await handleAll(interaction);
             }
@@ -149,45 +122,9 @@ async function handleDisk(interaction) {
     });
 }
 
-async function handleDirs(interaction, depth) {
-    const pattern = depth === 1 ? '/host-repo/*' : depth === 2 ? '/host-repo/*/*' : '/host-repo/*/*/*';
-    const { stdout, exitCode } = await executeCommand(
-        `du -sh ${pattern} 2>/dev/null | sort -rh | head -20`,
-        { cwd: '/', timeout: 30_000 }
-    );
-
-    if (exitCode !== 0 && !stdout.trim()) {
-        return interaction.editReply({ content: '❌ Failed to run `du`.' });
-    }
-
-    const rows = parseDu(stdout);
-    if (!rows.length) {
-        return interaction.editReply({ content: 'No directories found at `/host-repo`.' });
-    }
-
-    const lines = rows.map(r => `\`${r.size.padStart(7)}\`  ${r.path}`).join('\n');
-
-    await interaction.editReply({
-        embeds: [{
-            color: 0x5865F2,
-            title: `📁 Home-Server Directory Sizes (depth ${depth})`,
-            description: lines.slice(0, 4000),
-            footer: { text: 'du -sh /host-repo  ·  sorted largest first' },
-            timestamp: new Date().toISOString(),
-        }],
-    });
-}
-
 async function handleAll(interaction) {
-    // Run both commands in parallel
-    const [dfResult, duResult] = await Promise.all([
-        executeCommand('df -h', { cwd: '/', timeout: 10_000 }),
-        executeCommand('du -sh /host-repo/*/ 2>/dev/null | sort -rh | head -10', { cwd: '/', timeout: 30_000 }),
-    ]);
-
-    const dfRows = parseDf(dfResult.stdout);
-    const duRows = parseDu(duResult.stdout);
-
+    const { stdout } = await executeCommand('df -h', { cwd: '/', timeout: 10_000 });
+    const dfRows = parseDf(stdout);
     const worstPct = dfRows.length ? Math.max(...dfRows.map(r => r.pct)) : 0;
     const fields = [];
 
@@ -200,16 +137,6 @@ async function handleAll(interaction) {
         })));
     } else {
         fields.push({ name: '⚠️ Disk Info', value: 'Could not parse df output', inline: false });
-    }
-
-    // Separator + directory sizes
-    if (duRows.length) {
-        const dirLines = duRows.map(r => `\`${r.size.padStart(7)}\`  ${r.path}`).join('\n');
-        fields.push({
-            name: '📁 Largest dirs in home-server repo',
-            value: dirLines.slice(0, 1024),
-            inline: false,
-        });
     }
 
     // Alert if any filesystem is ≥ 90%
@@ -225,7 +152,7 @@ async function handleAll(interaction) {
             title: '💾 Storage Overview',
             description,
             fields,
-            footer: { text: 'df -h  ·  du -sh /host-repo' },
+            footer: { text: 'df -h inside bot container' },
             timestamp: new Date().toISOString(),
         }],
     });

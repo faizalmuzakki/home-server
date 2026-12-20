@@ -105,11 +105,13 @@ export function formatContainerList(containers) {
 }
 
 export async function getContainerStats(name) {
-    const container = docker.getContainer(name);
-    const [info, stats] = await Promise.all([
-        container.inspect(),
-        container.stats({ stream: false }),
+    // The container list, not inspect: the socket proxy does not allow inspect.
+    const [containers, stats] = await Promise.all([
+        docker.listContainers({ all: true }),
+        docker.getContainer(name).stats({ stream: false }),
     ]);
+    const info = containers.find((c) => c.Names.includes(`/${name}`) || c.Id.startsWith(name));
+    if (!info) throw new Error(`No such container: ${name}`);
 
     // CPU calculation per Docker docs
     const cpuDelta = stats.cpu_stats.cpu_usage.total_usage - stats.precpu_stats.cpu_usage.total_usage;
@@ -121,11 +123,10 @@ export async function getContainerStats(name) {
     const memLimit = stats.memory_stats.limit || 1;
 
     return {
-        name: info.Name.replace(/^\//, ''),
-        state: info.State.Status,
-        health: info.State.Health?.Status || 'n/a',
-        started: info.State.StartedAt,
-        image: info.Config.Image,
+        name: info.Names[0].replace(/^\//, ''),
+        state: info.State,
+        status: info.Status, // e.g. "Up 3 hours (healthy)"
+        image: info.Image,
         cpuPct,
         memUsage,
         memLimit,
@@ -134,12 +135,10 @@ export async function getContainerStats(name) {
 }
 
 export function formatContainerStats(s) {
-    const startedAt = new Date(s.started);
-    const uptimeSec = Math.floor((Date.now() - startedAt.getTime()) / 1000);
     return [
-        `**\`${s.name}\`** (${s.state}${s.health !== 'n/a' ? `, ${s.health}` : ''})`,
+        `**\`${s.name}\`** (${s.state})`,
         `Image: \`${s.image}\``,
-        `Uptime: ${formatSeconds(uptimeSec)}`,
+        `Status: ${s.status}`,
         `CPU: ${s.cpuPct.toFixed(1)}%`,
         `Memory: ${formatBytes(s.memUsage)} / ${formatBytes(s.memLimit)} (${s.memPct.toFixed(0)}%)`,
     ].join('\n');

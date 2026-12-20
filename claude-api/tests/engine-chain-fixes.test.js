@@ -107,7 +107,12 @@ test('engineEnv is a least-privilege allowlist per engine', () => {
 test('argv builders keep a flag-like prompt out of option parsing', () => {
   const prompt = '--help';
 
-  const claude = buildArgs({ prompt, model: 'sonnet', maxTurns: 2, outputFormat: 'json' });
+  const claude = buildArgs({ prompt, model: 'sonnet', maxTurns: 2, outputFormat: 'json', allowedTools: ['Bash'] });
+  assert.equal(claude.includes('--dangerously-skip-permissions'), false);
+  assert.equal(claude[claude.indexOf('--tools') + 1], 'WebSearch');
+  assert.equal(claude[claude.indexOf('--setting-sources') + 1], '');
+  assert.ok(claude.includes('--strict-mcp-config'));
+  assert.equal(claude.includes('Bash'), false);
   const claudeDash = claude.indexOf('--');
   assert.ok(claudeDash >= 0, 'claude argv should contain --');
   assert.equal(claude[claudeDash + 1], prompt);

@@ -44,7 +44,7 @@ export function executeCommand(command, options = {}) {
             timeout,
             maxBuffer: 1024 * 1024, // 1MB output buffer
             shell: '/bin/bash',
-            cwd: options.cwd || '/host-repo',
+            cwd: options.cwd || '/app',
             env: {
                 ...process.env,
                 PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
