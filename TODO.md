@@ -4,36 +4,9 @@ Open items and ideas for future sessions. Keep this current — remove what's do
 
 ## Open
 
-### Backups — offsite to Cloudflare R2
+### Backups — offsite copy to Cloudflare R2
 
-Local encrypted backups are running daily at 03:00. Still need offsite.
-
-**Steps:**
-1. Create a Cloudflare R2 bucket (e.g. `home-server-backups`). Free tier: 10GB storage, 1M Class A ops/month — current backup is ~1GB so well under.
-2. Create an R2 API token scoped to that bucket (Access Key ID + Secret).
-3. On the server, install rclone: `sudo apt install rclone` (or `curl https://rclone.org/install.sh | sudo bash` for latest).
-4. Run `rclone config` and add an S3-compatible remote:
-   - name: `r2`
-   - provider: `Cloudflare`
-   - access_key_id / secret_access_key: from step 2
-   - endpoint: `https://<account_id>.r2.cloudflarestorage.com`
-5. Create `scripts/.env.backup` (gitignored) from `scripts/.env.backup.example` and set:
-   ```
-   RCLONE_REMOTE=r2:home-server-backups
-   DISCORD_WEBHOOK_URL=...  # optional, reuse the deploy webhook
-   ```
-6. Test manually: `sudo /home/solork/Projects/home-server/scripts/backup-encrypted.sh`
-7. Verify files in R2 dashboard.
-
-### MongoDB — admin password rotation
-
-Current `mongodb/.env` password doesn't match what's actually stored in the DB (auth was rotated inside mongo at some point). The backup script currently falls back to a data-dir tarball, which works but isn't transaction-safe.
-
-**Fix:** start mongo once with `--noauth`, rotate the admin user, restart. Then mongodump will succeed and backups will be clean dumps instead of live data-dir copies.
-
-### Discord notifications for backup
-
-`scripts/.env.backup.example` supports `DISCORD_WEBHOOK_URL`. Once R2 is wired up, plug in the same webhook used by the deploy script (or a separate backup channel) so failures page you.
+`scripts/backup-encrypted.sh` runs daily as a systemd user timer. The R2 copy starts once the `R2_*` values are in `scripts/.env.backup` (see the example file).
 
 ## Ideas — not committed to, just parked
 
@@ -63,6 +36,7 @@ The full Sonarr/Radarr/Prowlarr/qBittorrent/Bazarr stack is commented out in `me
 
 ## Recently done
 
+- 2026-12-20 — Backup reduced to the data that exists only here (expense tracker, Discord bot, `.env` files), run as the normal user from a systemd timer.
 - 2026-07-31 — Purged obsolete 2FAuth service and docker-compose stack (TOTP secrets migrated to Vaultwarden).
 - 2026-07-30 — Archived palu-gada-root-bot: commented out docker-compose services. Root platform API is defunct since 2026-04-14 (DEV_TOKEN unauthorized). Code remains in git.
 - 2026-04-13 — Extended LVM from 58G to 116G; `/` went from 72% to 36% used.

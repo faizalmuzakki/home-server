@@ -1,213 +1,137 @@
 #!/bin/bash
-# Encrypted Backup Script
+# Daily encrypted backup of the data that exists only on this server:
+# the expense tracker, the Discord bot, and the .env files.
 #
-# Backs up bind-mount data directories + MongoDB dump, encrypted with age.
-# Runs as root to read container-owned files. Intended to be invoked by
-# root's crontab (see install-backup-cron.sh).
+# One file per run: /data/backups/daily/home-server-<stamp>.tar.gz.age
+# Runs as the normal user, not root. Encrypts with the age PUBLIC key only;
+# the private key is needed only to restore (see restore-backup.sh).
 #
-# Prerequisites:
-#   - age: sudo apt install age
-#   - jq:  sudo apt install jq
-#   - Key pair at /etc/home-server/age.key (auto-generated on first run)
-#
-# Config via scripts/.env.backup (optional):
-#   DISCORD_WEBHOOK_URL=...  # for failure/success notifications
-#   RCLONE_REMOTE=r2:bucket  # for offsite sync (requires rclone configured)
+# Config: scripts/.env.backup (see .env.backup.example).
+# Schedule: scripts/install-backup-timer.sh
 
 set -euo pipefail
+umask 077
+[ "$(id -u)" -ne 0 ] || { echo "Run as the normal user, not root." >&2; exit 1; }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_DIR="$(dirname "$SCRIPT_DIR")"
+REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+BACKUP_DIR="${BACKUP_DIR:-/data/backups/daily}"
+CONFIG="${BACKUP_CONFIG:-$REPO_DIR/scripts/.env.backup}"
+KEEP=14
+# A run right after boot can be faster than the network.
+RETRY=(--retry 5 --retry-delay 20 --retry-all-errors)
 
-BACKUP_BASE="/data/backups"
-STAMP="$(date +%Y%m%d-%H%M%S)"
-BACKUP_DIR="${BACKUP_BASE}/${STAMP}"
-AGE_KEY="${AGE_KEY:-/etc/home-server/age.key}"
-RETENTION_DAYS=14
-LOG_FILE="${BACKUP_BASE}/backup.log"
+log() { echo "[$(date '+%F %T')] $*"; }
 
-if [ "$(id -u)" -ne 0 ]; then
-    echo "This script must run as root (needed to read container-owned data dirs)."
-    echo "Run with: sudo $0"
-    exit 1
-fi
-
-if [ -f "${SCRIPT_DIR}/.env.backup" ]; then
-    # shellcheck disable=SC1091
-    source "${SCRIPT_DIR}/.env.backup"
-fi
-
-mkdir -p "$BACKUP_BASE"
-exec > >(tee -a "$LOG_FILE") 2>&1
-
-log() { echo "[$(date +%H:%M:%S)] $*"; }
-die() { log "ERROR: $*"; notify_failure "$*"; exit 1; }
-
-notify_discord() {
-    local title=$1 desc=$2 color=$3
-    [ -z "${DISCORD_WEBHOOK_URL:-}" ] && return 0
-    curl -sf -H "Content-Type: application/json" \
-        -d "$(jq -nc --arg t "$title" --arg d "$desc" --argjson c "$color" \
-            '{embeds:[{title:$t,description:$d,color:$c,timestamp:(now|todate)}]}')" \
-        "$DISCORD_WEBHOOK_URL" >/dev/null || true
+notify() { # title, text, colour
+    [ -n "${DISCORD_WEBHOOK_URL:-}" ] || return 0
+    jq -nc --arg t "$1" --arg d "$2" --argjson c "$3" '{embeds:[{title:$t,description:$d,color:$c}]}' |
+        curl -sf -m 200 "${RETRY[@]}" -H 'Content-Type: application/json' -d @- \
+            -K <(printf 'url = "%s"\n' "$DISCORD_WEBHOOK_URL") >/dev/null || log "Discord message failed"
 }
 
-notify_failure() {
-    notify_discord "❌ Backup failed" "$1" 15158332
-}
-
-notify_success() {
-    local size=$1 count=$2
-    notify_discord "✅ Backup complete" "Size: ${size}\nItems: ${count}\nPath: ${BACKUP_DIR}" 3066993
-}
-
-command -v age >/dev/null || die "'age' not installed (sudo apt install age)"
-command -v jq  >/dev/null || die "'jq' not installed"
-if [ -n "${RCLONE_REMOTE:-}" ] && ! command -v rclone >/dev/null; then
-    die "'rclone' is not installed but RCLONE_REMOTE is set (sudo apt install rclone)"
-fi
-
-if [ ! -f "$AGE_KEY" ]; then
-    log "Generating age key at $AGE_KEY"
-    mkdir -p "$(dirname "$AGE_KEY")"
-    chmod 700 "$(dirname "$AGE_KEY")"
-    age-keygen -o "$AGE_KEY"
-    chmod 600 "$AGE_KEY"
-    log "⚠️  BACK UP THIS KEY: $AGE_KEY — without it, backups cannot be decrypted"
-fi
-AGE_RECIPIENT=$(grep "public key:" "$AGE_KEY" | cut -d: -f2 | tr -d ' ')
-
-mkdir -p "$BACKUP_DIR"
-log "=== Backup started: $STAMP ==="
-log "Target: $BACKUP_DIR"
-
-# Services with bind-mounted data directories worth backing up.
-# Format: <label>:<path-relative-to-repo>
-TARGETS=(
-    "vaultwarden:vaultwarden/data"
-    "mongodb-dump:__mongodump__"
-    "expense-tracker-api:expense-tracker/api/data"
-    "expense-tracker-wa:expense-tracker/whatsapp-bot/auth_info"
-    "palu-gada-bot:palu-gada-bot/data"
-    "palu-gada-root-bot:palu-gada-root-bot/data"
-    "uptime-kuma:uptime-kuma/data"
-    "adguard-conf:adguard/conf"
-    "adguard-work:adguard/work"
-    "homeassistant:homeassistant/homeassistant"
-    "traefik-certs:traefik/certs"
-    "dockge:dockge/data"
-    "homer:homer/config"
-    "syncthing:syncthing/config"
-    "crowdsec-config:crowdsec/config"
-    "tailscale-state:tailscale/data"
-    "scrutiny-config:scrutiny/config"
-    "scrutiny-influxdb:scrutiny/influxdb"
-)
-
-ITEM_COUNT=0
-SKIPPED=()
-
-backup_path() {
-    local label=$1 path=$2
-    local out="${BACKUP_DIR}/${label}.tar.gz.age"
-    if [ ! -e "$path" ]; then
-        SKIPPED+=("$label (missing: $path)")
-        return 0
-    fi
-    log "  → $label"
-    # tar exit 1 = "some files changed during read" (live DB files) — non-fatal.
-    # exit 2 = fatal. Anything else we swallow and log as warning.
-    set +e
-    tar czf "${out}.tar.gz.tmp" \
-        --warning=no-file-changed \
-        --warning=no-file-removed \
-        -C "$(dirname "$path")" "$(basename "$path")" 2>/dev/null
+STEP="start"
+STAGE=""
+OUT=""
+finish() {
     local rc=$?
-    set -e
-    if [ $rc -ne 0 ] && [ $rc -ne 1 ]; then
-        rm -f "${out}.tar.gz.tmp"
-        SKIPPED+=("$label (tar exit $rc)")
-        return 0
-    fi
-    age -r "$AGE_RECIPIENT" < "${out}.tar.gz.tmp" > "$out"
-    rm -f "${out}.tar.gz.tmp"
-    ITEM_COUNT=$((ITEM_COUNT + 1))
-}
-
-backup_mongodump() {
-    local out="${BACKUP_DIR}/mongodb-dump.archive.age"
-    if ! docker ps --format '{{.Names}}' | grep -q '^mongodb$'; then
-        SKIPPED+=("mongodb-dump (container not running)")
-        return 0
-    fi
-    # shellcheck disable=SC1091
-    set -a; source "${REPO_DIR}/mongodb/.env"; set +a
-
-    log "  → mongodb-dump (via mongodump)"
-    local tmp="/tmp/.mongodump.$$"
-    set +e
-    docker exec mongodb mongodump \
-        --username "$MONGO_ROOT_USERNAME" \
-        --password "$MONGO_ROOT_PASSWORD" \
-        --authenticationDatabase admin \
-        --archive --gzip >"$tmp" 2>/dev/null
-    local dump_rc=$?
-    set -e
-
-    if [ $dump_rc -eq 0 ] && [ -s "$tmp" ]; then
-        age -r "$AGE_RECIPIENT" <"$tmp" >"$out"
-        rm -f "$tmp"
-        ITEM_COUNT=$((ITEM_COUNT + 1))
-    else
-        rm -f "$tmp"
-        log "     mongodump failed (auth mismatch?) — falling back to data-dir tarball"
-        backup_path "mongodb-datadir" "${REPO_DIR}/mongodb/data"
+    [ -n "$STAGE" ] && rm -rf "$STAGE"
+    [ -n "$OUT" ] && rm -f "$OUT.part"
+    if [ $rc -ne 0 ]; then
+        log "FAILED at: $STEP (exit $rc)"
+        notify "Backup failed" "Step: $STEP. See: journalctl --user -u home-server-backup" 15158332
     fi
 }
+trap finish EXIT
 
-log "[1/4] Backing up service data..."
-for entry in "${TARGETS[@]}"; do
-    label="${entry%%:*}"
-    target="${entry#*:}"
-    if [ "$target" = "__mongodump__" ]; then
-        backup_mongodump
-    else
-        backup_path "$label" "${REPO_DIR}/${target}"
-    fi
-done
+STEP="read config"
+# Default: the Discord address the deploy webhook already uses. Read first, so a
+# broken config can still be reported.
+DEFAULT_DISCORD="$(sed -n 's/^DISCORD_WEBHOOK_URL=//p' "$REPO_DIR/webhook/.env" 2>/dev/null | tail -1 | tr -d "\"'")" || true
+DISCORD_WEBHOOK_URL="$DEFAULT_DISCORD"
+# shellcheck disable=SC1090
+source "$CONFIG"
+: "${DISCORD_WEBHOOK_URL:=$DEFAULT_DISCORD}"
+: "${AGE_RECIPIENT:?AGE_RECIPIENT is not set in $CONFIG}"
 
-log "[2/4] Backing up compose configs and .env files..."
-COMPOSE_OUT="${BACKUP_DIR}/compose-configs.tar.gz.age"
-(cd "$REPO_DIR" && tar czf - \
-    --exclude='*/node_modules' \
-    --exclude='*/data' \
-    --exclude='*/logs' \
-    --exclude='.git' \
-    $(find . -maxdepth 2 -name 'docker-compose.yml' -o -name '.env' | sed 's|^\./||')) \
-    | age -r "$AGE_RECIPIENT" > "$COMPOSE_OUT"
-ITEM_COUNT=$((ITEM_COUNT + 1))
+STEP="prepare $BACKUP_DIR"
+mkdir -p "$BACKUP_DIR"
+exec 9>"$BACKUP_DIR/.lock"
+flock -n 9 || { STEP="another backup is running"; exit 1; }
+rm -rf "$BACKUP_DIR"/.stage.* "$BACKUP_DIR"/*.part # left by a power cut
+STAGE="$(mktemp -d "$BACKUP_DIR/.stage.XXXXXX")"
 
-log "[3/4] Pruning local backups older than ${RETENTION_DAYS} days..."
-find "$BACKUP_BASE" -maxdepth 1 -type d -name '20*' -mtime +${RETENTION_DAYS} \
-    -exec rm -rf {} \; 2>/dev/null || true
+# A plain copy of a live SQLite file can be torn, so use SQLite's own backup.
+copy_db() { # source, destination
+    STEP="database $1"
+    mkdir -p "$(dirname "$STAGE/$2")"
+    python3 - "$REPO_DIR/$1" "$STAGE/$2" <<'PY'
+import pathlib, sqlite3, sys
+src = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True, timeout=30)
+dst = sqlite3.connect(sys.argv[2])
+src.backup(dst)
+dst.execute("PRAGMA journal_mode=DELETE")
+result = dst.execute("PRAGMA integrity_check").fetchone()[0]
+tables = dst.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+dst.close()
+if result != "ok" or not tables:
+    sys.exit(f"bad copy: integrity={result}, tables={tables}")
+PY
+}
 
-log "[4/4] Offsite sync..."
-if [ -n "${RCLONE_REMOTE:-}" ]; then
-    rclone sync "$BACKUP_BASE" "$RCLONE_REMOTE" \
-        --exclude 'backup.log' \
-        --transfers 4 \
-        --retries 3 \
-        || die "rclone sync failed"
-    log "  → synced to $RCLONE_REMOTE"
+copy_dir() { # source, destination
+    STEP="folder $1"
+    mkdir -p "$(dirname "$STAGE/$2")"
+    cp -a "$REPO_DIR/$1" "$STAGE/$2"
+}
+
+log "Backup started"
+copy_db  expense-tracker/api/data/expenses.db   expense-tracker/api/data/expenses.db
+copy_dir expense-tracker/api/data/uploads       expense-tracker/api/data/uploads
+copy_dir expense-tracker/whatsapp-bot/auth_info expense-tracker/whatsapp-bot/auth_info
+copy_db  palu-gada-bot/data/bot.db              palu-gada-bot/data/bot.db
+
+STEP=".env files"
+(cd "$REPO_DIR" && find . -maxdepth 2 -type f \( -name .env -o -name .env.backup \) -print0 |
+    xargs -0 -r cp --parents -p -t "$STAGE")
+
+STEP="pack and encrypt"
+OUT="$BACKUP_DIR/home-server-$(date +%Y%m%d-%H%M%S).tar.gz.age"
+tar czf - -C "$STAGE" . | age -r "$AGE_RECIPIENT" >"$OUT.part"
+mv "$OUT.part" "$OUT"
+SIZE="$(du -h "$OUT" | cut -f1)"
+log "Written: $OUT ($SIZE)"
+
+# Keep by count, not by age: if backups stop, the last good ones stay.
+STEP="remove old backups"
+find "$BACKUP_DIR" -maxdepth 1 -name 'home-server-*.tar.gz.age' | sort | head -n -"$KEEP" | xargs -r rm --
+
+STEP="copy to R2"
+if [ -n "${R2_BUCKET_URL:-}" ]; then
+    r2() {
+        curl -sf --aws-sigv4 "aws:amz:auto:s3" \
+            -K <(printf 'user = "%s:%s"\n' "$R2_ACCESS_KEY_ID" "$R2_SECRET_ACCESS_KEY") "$@"
+    }
+    r2_size() { r2 -m 60 -I "$1" | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}'; }
+    # Every kept file, not only today's: a failed upload is made up the next day.
+    for f in "$BACKUP_DIR"/home-server-*.tar.gz.age; do
+        url="${R2_BUCKET_URL%/}/$(basename "$f")"
+        size="$(stat -c %s "$f")"
+        [ "$(r2_size "$url" || true)" = "$size" ] && continue
+        r2 -m 3600 "${RETRY[@]}" -T "$f" "$url" >/dev/null
+        there="$(r2_size "$url")"
+        [ "$there" = "$size" ] || { STEP="R2 size check (here $size, there ${there:-none})"; exit 1; }
+        log "Copied to R2: $(basename "$f")"
+    done
+    OFFSITE="yes"
 else
-    log "  → skipped (RCLONE_REMOTE unset)"
+    log "R2 not configured, local copy only"
+    OFFSITE="NO"
 fi
 
-TOTAL_SIZE=$(du -sh "$BACKUP_DIR" | cut -f1)
-log "=== Backup complete: $TOTAL_SIZE, $ITEM_COUNT items ==="
-if [ ${#SKIPPED[@]} -gt 0 ]; then
-    log "Skipped:"
-    for s in "${SKIPPED[@]}"; do log "  - $s"; done
+# Sunday sign of life, so silence is noticed.
+if [ "$(date +%u)" = 7 ]; then
+    COUNT="$(find "$BACKUP_DIR" -maxdepth 1 -name 'home-server-*.tar.gz.age' | wc -l)"
+    notify "Backups OK" "$COUNT kept here, newest $SIZE, offsite copy: $OFFSITE" 3066993
 fi
-
-notify_success "$TOTAL_SIZE" "$ITEM_COUNT"
+STEP="done"
+log "Backup complete"
