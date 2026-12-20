@@ -1,7 +1,6 @@
 # Environment files (contain secrets)
-.env
-*.env.local
-*.env.backup
+.env*
+!.env*.example
 
 
 # Node

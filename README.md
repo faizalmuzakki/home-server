@@ -274,17 +274,12 @@ docker volume prune
 
 ### Backup Strategy
 
+`scripts/backup-encrypted.sh` writes one encrypted file a day to `/data/backups/daily/` and keeps the last 14. Contents: expense tracker, Discord bot data, `.env` files.
+
 ```bash
-# Simple backup - copy all service data
-rsync -av --exclude='*.log' ~/Projects/home-server/ /data/backups/home-server/
-
-# Critical data only (passwords + 2FA)
-cp -r vaultwarden/data /data/backups/vaultwarden-$(date +%Y%m%d)
-cp -r 2fauth/data /data/backups/2fauth-$(date +%Y%m%d)
-
-# Database export (MongoDB)
-docker exec mongodb mongodump --out /shared/backup
-cp -r /data/shared/backup /data/backups/mongodb-$(date +%Y%m%d)
+cp scripts/.env.backup.example scripts/.env.backup   # fill in AGE_RECIPIENT
+./scripts/install-backup-timer.sh                    # daily at 03:00
+./scripts/restore-backup.sh                          # usage: list, show, extract
 ```
 
 ## Quick Start
@@ -376,19 +371,6 @@ docker stats
 # In each service directory:
 docker compose pull
 docker compose up -d
-```
-
-### Backup script
-```bash
-#!/bin/bash
-BACKUP_DIR="/data/backups/$(date +%Y%m%d)"
-mkdir -p $BACKUP_DIR
-
-# Backup Docker volumes
-for vol in $(docker volume ls -q); do
-  docker run --rm -v $vol:/data -v $BACKUP_DIR:/backup alpine \
-    tar czf /backup/$vol.tar.gz /data
-done
 ```
 
 ## Network Diagram
