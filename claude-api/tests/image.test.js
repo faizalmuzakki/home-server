@@ -160,3 +160,16 @@ test('a picture gets 60 s per login, text keeps its 10 minutes', () => {
   assert.equal(claudeTimeoutMs(image), 60_000);
   assert.equal(claudeTimeoutMs(), 600_000);
 });
+
+test('a result line without an answer moves on to the second login', async () => {
+  const script = `
+if (!process.env.CLAUDE_CONFIG_DIR) {
+  console.log(JSON.stringify({ type: 'result', subtype: 'error_max_turns' }));
+  process.exit(0);
+}${ECHO}`;
+  await withFakeClaude(script, 'cl,cls', async () => {
+    const res = await post({ prompt: 'read this', image });
+    assert.equal(res.status, 200);
+    assert.match((await res.json()).result.result, /read this/);
+  });
+});

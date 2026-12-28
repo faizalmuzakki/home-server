@@ -889,7 +889,7 @@ function runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns
 
       // Without a good result line there is no answer: stdout is only the stream's own
       // events, or an API error that a caller looking for JSON would take as its data.
-      if (image && (!parsed || parsed.is_error)) {
+      if (image && (!parsed?.result || parsed.is_error)) {
         const detail = parsed ? shortReason(parsed.result || parsed.subtype) : 'no result event';
         log('error', { event: 'cli_failed', detail, ...diagnostics });
         return reject(new EngineError(`Claude CLI (${engine}) failed: ${detail}`, { engine, reason: detail }));

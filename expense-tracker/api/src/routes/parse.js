@@ -39,7 +39,7 @@ const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
 
-// The API key first; when it fails (monthly limit reached, no credit, outage) the
+// The API key first; when it fails (monthly limit reached, no credit, outage, no usable answer) the
 // subscription reads the picture. That costs no tokens, so its usage is 0, as for text.
 async function askAboutImage(prompt, image) {
   try {
@@ -57,13 +57,14 @@ async function askAboutImage(prompt, image) {
     const textBlock = response.content.find((block) => block.type === 'text');
     if (!textBlock) throw new Error('Claude response contained no text block');
     return {
-      text: textBlock.text,
+      parsed: JSON.parse(extractJsonObject(textBlock.text)),
       usage: { input_tokens: response.usage.input_tokens, output_tokens: response.usage.output_tokens },
     };
   } catch (error) {
     console.warn('Image via API key failed, trying the subscription:', error.message);
     try {
-      return { text: await askClaude(prompt, image), usage: { input_tokens: 0, output_tokens: 0 } };
+      const text = await askClaude(prompt, image);
+      return { parsed: JSON.parse(extractJsonObject(text)), usage: { input_tokens: 0, output_tokens: 0 } };
     } catch (fallbackError) {
       const reason = error.error?.error?.message || error.message;
       throw new Error(`Could not read the image. API key: ${reason}\nSubscription: ${fallbackError.message}`);
@@ -218,8 +219,7 @@ If kind is "food", estimate nutrition and return ONLY this JSON:
 
 If kind is "unknown", return ONLY: {"kind": "unknown", "reason": "<short reason>"}`;
 
-    const { text, usage } = await askAboutImage(prompt, { media_type: mediaType, data: image });
-    const parsed = JSON.parse(extractJsonObject(text));
+    const { parsed, usage } = await askAboutImage(prompt, { media_type: mediaType, data: image });
 
     // Backward compat: older prompt versions / receipts without an explicit
     // discriminator are treated as expenses.

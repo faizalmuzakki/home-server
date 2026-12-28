@@ -72,3 +72,14 @@ test('an outage on the API key is not retried: the subscription is the second tr
   assert.equal(body.amount, 38600);
   assert.equal(calls.length, 2);
 });
+
+test('an answer without usable data on the API key: the subscription gets its turn', async () => {
+  for (const text of ['I cannot read this photo', '{"kind":"expense","items":["cut off']) {
+    calls = [];
+    paid = { status: 200, body: { content: [{ type: 'text', text }], usage: { input_tokens: 10, output_tokens: 5 } } };
+    const { status, body } = await parseImage();
+    assert.equal(status, 200);
+    assert.equal(body.amount, 38600);
+    assert.equal(calls.length, 2);
+  }
+});
