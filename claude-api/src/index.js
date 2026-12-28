@@ -63,10 +63,11 @@ app.use(cors({
   credentials: true,
 }));
 
-app.use(express.json({ limit: '1mb' }));
-
 // Routes
-app.use('/api/prompt', requireAuth, apiLimiter, promptRoutes);
+// A prompt can carry a picture. The body is read only after the auth check.
+app.use('/api/prompt', requireAuth, apiLimiter, express.json({ limit: '15mb' }), promptRoutes);
+
+app.use(express.json({ limit: '1mb' }));
 
 // Health check (no auth required, for monitoring)
 app.get('/health', (req, res) => {

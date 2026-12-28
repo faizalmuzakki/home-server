@@ -83,14 +83,19 @@ export function nextEngines(chain, cooldowns, now = Date.now()) {
  * POST /api/prompt
  * Send a prompt to the engine chain and get a JSON response.
  *
- * Body: { prompt: string, systemPrompt?: string, model?: string, effort?: string, maxTurns?: number }
+ * Body: { prompt: string, systemPrompt?: string, model?: string, effort?: string, maxTurns?: number,
+ *         image?: { media_type: string, data: string (base64) } }
  * Response: { id, result, duration_ms }
  */
 router.post('/', async (req, res) => {
-  const { prompt, systemPrompt, model, effort, maxTurns } = req.body;
+  const { prompt, systemPrompt, model, effort, maxTurns, image } = req.body;
 
   if (!prompt || typeof prompt !== 'string') {
     return res.status(400).json({ error: 'prompt is required and must be a string' });
+  }
+
+  if (image !== undefined && !isValidImage(image)) {
+    return res.status(400).json({ error: 'image must be { media_type: image/jpeg|png|gif|webp, data: base64 }' });
   }
 
   if (activeSessions.size >= MAX_CONCURRENT) {
@@ -102,7 +107,7 @@ router.post('/', async (req, res) => {
   activeSessions.set(sessionId, Date.now());
 
   try {
-    const result = await runEngineChain({ prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId: req.id });
+    const result = await runEngineChain({ prompt, systemPrompt, model, effort, maxTurns, image, sessionId, requestId: req.id });
     res.json({ id: sessionId, result, duration_ms: Date.now() - activeSessions.get(sessionId) });
   } catch (err) {
     res.status(500).json({ id: sessionId, error: err.message });
@@ -476,16 +481,51 @@ function describeFailure({ parsed, stderr, code, maxTurns }) {
   return `exited with code ${code}`;
 }
 
-export function buildArgs({ prompt, systemPrompt, model, effort, maxTurns, outputFormat = 'json' }) {
+const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+
+export function isValidImage(image) {
+  return Boolean(image) && IMAGE_TYPES.has(image.media_type)
+    && typeof image.data === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(image.data);
+}
+
+/** The stdin line that carries a prompt with a picture (`--input-format stream-json`). */
+export function imageInput({ prompt, image }) {
+  return `${JSON.stringify({
+    type: 'user',
+    message: {
+      role: 'user',
+      content: [
+        { type: 'image', source: { type: 'base64', media_type: image.media_type, data: image.data } },
+        { type: 'text', text: prompt },
+      ],
+    },
+  })}\n`;
+}
+
+/** The `result` event of stream-json output: the same object `--output-format json` prints. */
+export function resultEvent(stdout) {
+  for (const line of stdout.split('\n').reverse()) {
+    try {
+      const event = JSON.parse(line);
+      if (event?.type === 'result') return event;
+    } catch { /* not JSON */ }
+  }
+  return null;
+}
+
+export function buildArgs({ prompt, systemPrompt, model, effort, maxTurns, outputFormat = 'json', image = null }) {
   // -p/--print is a boolean in Claude Code; the prompt is positional. Put it
   // last behind `--` so a prompt that starts with a dash is never a flag.
   //
   // Web search is the only tool: no shell, files, MCP servers or user settings.
   // The caller cannot widen this.
+  // A picture can only go in over stdin, and gets no tools at all: reading it needs none.
+  if (image) outputFormat = 'stream-json';
   const args = [
     '-p', '--output-format', outputFormat,
-    '--tools', 'WebSearch',
-    '--allowedTools', 'WebSearch',
+    ...(image
+      ? ['--input-format', 'stream-json', '--tools', '']
+      : ['--tools', 'WebSearch', '--allowedTools', 'WebSearch']),
     '--strict-mcp-config',
     '--setting-sources', '',
     '--no-session-persistence',
@@ -514,7 +554,7 @@ export function buildArgs({ prompt, systemPrompt, model, effort, maxTurns, outpu
 
   args.push('--max-turns', String(resolveMaxTurns(maxTurns)));
 
-  args.push('--', prompt);
+  if (!image) args.push('--', prompt);
   return args;
 }
 
@@ -612,7 +652,7 @@ function logEngineUnavailable(engine) {
  * Walks the chain in order and returns the first engine's result. Failures are
  * collected into one error so the caller can see why every engine gave up.
  */
-async function runEngineChain({ prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId }) {
+async function runEngineChain({ prompt, systemPrompt, model, effort, maxTurns, image, sessionId, requestId }) {
   const chain = parseEngineChain(process.env.ENGINE_CHAIN);
   const runnable = new Set(nextEngines(chain, engineCooldowns, Date.now()));
   const failures = [];
@@ -626,6 +666,12 @@ async function runEngineChain({ prompt, systemPrompt, model, effort, maxTurns, s
       continue;
     }
 
+    // Only Claude Code gets the picture; another engine would answer without having seen it.
+    if (image && engine !== 'cl' && engine !== 'cls') {
+      failures.push({ engine, reason: 'no_image_support' });
+      continue;
+    }
+
     if (!resolveEngineBin(engine)) {
       logEngineUnavailable(engine);
       failures.push({ engine, reason: 'unavailable' });
@@ -634,7 +680,7 @@ async function runEngineChain({ prompt, systemPrompt, model, effort, maxTurns, s
 
     try {
       const result = engine === 'cl' || engine === 'cls'
-        ? await runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId })
+        ? await runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns, image, sessionId, requestId })
         : await runExternalEngine(engine, { prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId }, failures[0]?.reason);
       return decorateResult(engine, result, failures);
     } catch (err) {
@@ -726,13 +772,13 @@ function runExternalEngine(engine, params, reason, onSpawn = null) {
  * Runs `cl` or `cls` in JSON mode. The two engines share the code; only the
  * child environment differs.
  */
-function runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns, sessionId, requestId }, onSpawn = null) {
+function runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns, image, sessionId, requestId }, onSpawn = null) {
   return new Promise((resolve, reject) => {
     const resolvedEffort = effort || process.env.DEFAULT_EFFORT || 'high';
     const startedAt = Date.now();
     const resolvedModel = resolveModel(model);
     const resolvedMaxTurns = resolveMaxTurns(maxTurns);
-    const args = buildArgs({ prompt, systemPrompt, model, effort: resolvedEffort, maxTurns });
+    const args = buildArgs({ prompt, systemPrompt, model, effort: resolvedEffort, maxTurns, image });
     const bin = resolveEngineBin(engine) || defaultBin(engine);
 
     log('info', { event: 'cli_start', engine, mode: 'json', session_id: sessionId, request_id: requestId, model: resolvedModel, max_turns: resolvedMaxTurns, prompt_chars: prompt.length });
@@ -743,9 +789,14 @@ function runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns
       cwd: '/tmp',
       // Close stdin — the CLI otherwise prints a "no stdin data received in 3s"
       // warning to stderr and adds a 3s startup delay.
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [image ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
     if (onSpawn) onSpawn(proc);
+    if (image) {
+      // A CLI that exits before reading everything closes the pipe; its exit code says why.
+      proc.stdin.on('error', () => {});
+      proc.stdin.end(imageInput({ prompt, image }));
+    }
 
     let stdout = '';
     let stderr = '';
@@ -785,7 +836,8 @@ function runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns
       settle(() => {
       const duration = Date.now() - startedAt;
       let parsed = null;
-      try { parsed = JSON.parse(stdout); } catch { /* not JSON */ }
+      if (image) parsed = resultEvent(stdout);
+      else try { parsed = JSON.parse(stdout); } catch { /* not JSON */ }
 
       const diagnostics = {
         engine,

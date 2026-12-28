@@ -6,13 +6,13 @@ import { parseTextValidators, parseImageValidators, sanitizeBase64Image } from '
 
 const router = Router();
 
-// Claude API service for text parsing (uses Max subscription)
+// Claude API service (uses the Max subscription): text parsing, and images when the API key fails
 const CLAUDE_API_URL = process.env.CLAUDE_API_URL || 'http://claude-api:3100';
 const CLAUDE_API_SECRET = process.env.CLAUDE_API_SECRET;
 
 const JSON_ONLY_SYSTEM_PROMPT = 'Respond with ONLY a single raw JSON object matching the schema in the user message. No prose before or after. No markdown fences. No commentary.';
 
-async function askClaude(prompt) {
+async function askClaude(prompt, image) {
   const res = await fetch(`${CLAUDE_API_URL}/api/prompt`, {
     method: 'POST',
     headers: {
@@ -20,7 +20,7 @@ async function askClaude(prompt) {
       'Authorization': `Bearer ${CLAUDE_API_SECRET}`,
     },
     // Low effort: pulling amount/vendor/date out of a short line is extraction, not reasoning.
-    body: JSON.stringify({ prompt, maxTurns: 1, effort: 'low', systemPrompt: JSON_ONLY_SYSTEM_PROMPT }),
+    body: JSON.stringify({ prompt, image, maxTurns: 1, effort: 'low', systemPrompt: JSON_ONLY_SYSTEM_PROMPT }),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
@@ -32,10 +32,41 @@ async function askClaude(prompt) {
   throw new Error('Unexpected response format from Claude API');
 }
 
-// Keep Anthropic SDK for image parsing (multimodal not supported via CLI)
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
+
+// The API key first; when it fails (monthly limit reached, no credit, outage) the
+// subscription reads the picture. That costs no tokens, so its usage is 0, as for text.
+async function askAboutImage(prompt, image) {
+  try {
+    const response = await anthropic.messages.create({
+      model: 'claude-sonnet-5',
+      max_tokens: 2000,
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'image', source: { type: 'base64', ...image } },
+          { type: 'text', text: prompt },
+        ],
+      }],
+    });
+    const textBlock = response.content.find((block) => block.type === 'text');
+    if (!textBlock) throw new Error('Claude response contained no text block');
+    return {
+      text: textBlock.text,
+      usage: { input_tokens: response.usage.input_tokens, output_tokens: response.usage.output_tokens },
+    };
+  } catch (error) {
+    console.warn('Image via API key failed, trying the subscription:', error.message);
+    try {
+      return { text: await askClaude(prompt, image), usage: { input_tokens: 0, output_tokens: 0 } };
+    } catch (fallbackError) {
+      const reason = error.error?.error?.message || error.message;
+      throw new Error(`Could not read the image. API key: ${reason} Subscription: ${fallbackError.message}`);
+    }
+  }
+}
 
 // Extract the first balanced JSON object from a response. Tolerates prose
 // preamble/suffix and markdown code fences — the model occasionally ignores
@@ -138,23 +169,7 @@ router.post('/image', sanitizeBase64Image, parseImageValidators, async (req, res
     else if (image.startsWith('R0lGOD')) mediaType = 'image/gif';
     else if (image.startsWith('UklGR')) mediaType = 'image/webp';
 
-    const response = await anthropic.messages.create({
-      model: 'claude-sonnet-5',
-      max_tokens: 2000,
-      messages: [{
-        role: 'user',
-        content: [
-          {
-            type: 'image',
-            source: {
-              type: 'base64',
-              media_type: mediaType,
-              data: image,
-            },
-          },
-          {
-            type: 'text',
-            text: `First classify this image, then extract data.
+    const prompt = `First classify this image, then extract data.
 
 Set "kind" to:
 - "expense" if it is a receipt, invoice, bill, purchase, or payment/transfer proof (money spent or received). This includes e-commerce/delivery app screenshots (Shopee, Tokopedia, Lazada, GoFood, GrabFood, etc.) of an order list, order detail or checkout that show what was paid
@@ -183,6 +198,8 @@ If kind is "expense", return ONLY this JSON:
 For an app order screenshot, "amount" is the order total actually paid (e.g. "Total pesanan" / "Total N produk"), not the item's list or strikethrough price, "vendor" is the shop name, and "description" is the product.
 If the image shows SEVERAL separate orders or receipts, return ONLY {"kind": "expense", "transactions": [<one object per order, each with the expense fields above except "kind">]}.
 
+Dates on Indonesian receipts are day first: "28.12.26" is 2026-12-28, "05/01/27" is 2027-01-05.
+
 If kind is "food", estimate nutrition and return ONLY this JSON:
 {
   "kind": "food",
@@ -196,25 +213,17 @@ If kind is "food", estimate nutrition and return ONLY this JSON:
   "confidence": <0-1>
 }
 
-If kind is "unknown", return ONLY: {"kind": "unknown", "reason": "<short reason>"}`
-          }
-        ]
-      }]
-    });
+If kind is "unknown", return ONLY: {"kind": "unknown", "reason": "<short reason>"}`;
 
-    const textBlock = response.content.find((block) => block.type === 'text');
-    if (!textBlock) throw new Error('Claude response contained no text block');
-    const parsed = JSON.parse(extractJsonObject(textBlock.text));
+    const { text, usage } = await askAboutImage(prompt, { media_type: mediaType, data: image });
+    const parsed = JSON.parse(extractJsonObject(text));
 
     // Backward compat: older prompt versions / receipts without an explicit
     // discriminator are treated as expenses.
     if (!parsed.kind && !parsed.error) parsed.kind = 'expense';
 
     // Add token usage for cost tracking
-    parsed.usage = {
-      input_tokens: response.usage.input_tokens,
-      output_tokens: response.usage.output_tokens
-    };
+    parsed.usage = usage;
 
     res.json(parsed);
   } catch (error) {
