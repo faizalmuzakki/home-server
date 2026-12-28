@@ -4,7 +4,7 @@ import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import express from 'express';
-import promptRoutes, { buildArgs, imageInput, isValidImage, resultEvent, resetQuotaCooldown, getQuotaCooldownUntil } from '../src/routes/prompt.js';
+import promptRoutes, { buildArgs, imageInput, isValidImage, resultEvent, resetQuotaCooldown, getQuotaCooldownUntil, claudeTimeoutMs } from '../src/routes/prompt.js';
 
 const image = { media_type: 'image/jpeg', data: '/9j/AAAA' };
 
@@ -145,4 +145,18 @@ test('streaming refuses a picture instead of ignoring it', async () => {
     body: JSON.stringify({ prompt: 'read this', image }),
   });
   assert.equal(res.status, 400);
+});
+
+test('an API error in the result line is a failure, even when the CLI exits 0', async () => {
+  const script = `console.log(JSON.stringify({ type: 'result', is_error: true, result: 'API Error: 400 {"type":"error"}' }));`;
+  await withFakeClaude(script, 'cl', async () => {
+    const res = await post({ prompt: 'read this', image });
+    assert.equal(res.status, 500);
+    assert.match((await res.json()).error, /API Error: 400/);
+  });
+});
+
+test('a picture gets 60 s per login, text keeps its 10 minutes', () => {
+  assert.equal(claudeTimeoutMs(image), 60_000);
+  assert.equal(claudeTimeoutMs(), 600_000);
 });

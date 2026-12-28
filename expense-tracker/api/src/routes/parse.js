@@ -66,7 +66,7 @@ async function askAboutImage(prompt, image) {
       return { text: await askClaude(prompt, image), usage: { input_tokens: 0, output_tokens: 0 } };
     } catch (fallbackError) {
       const reason = error.error?.error?.message || error.message;
-      throw new Error(`Could not read the image. API key: ${reason} Subscription: ${fallbackError.message}`);
+      throw new Error(`Could not read the image. API key: ${reason}\nSubscription: ${fallbackError.message}`);
     }
   }
 }

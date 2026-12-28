@@ -63,5 +63,12 @@ test('both fail: the error names both reasons', async () => {
   subscription = { status: 500, body: { error: 'All engines failed: cl (quota_limit)' } };
   const { status, body } = await parseImage();
   assert.equal(status, 500);
-  assert.equal(body.error, `Could not read the image. API key: ${LIMIT} Subscription: All engines failed: cl (quota_limit)`);
+  assert.equal(body.error, `Could not read the image. API key: ${LIMIT}\nSubscription: All engines failed: cl (quota_limit)`);
+});
+
+test('an outage on the API key is not retried: the subscription is the second try', async () => {
+  paid = { status: 529, body: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } } };
+  const { body } = await parseImage();
+  assert.equal(body.amount, 38600);
+  assert.equal(calls.length, 2);
 });

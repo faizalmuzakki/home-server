@@ -808,8 +808,7 @@ function runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns
     let timedOut = false;
     let settled = false;
     let graceTimer = null;
-    // Someone waits for the picture's answer, and the next login still needs its turn.
-    const timeoutMs = image ? Math.min(IMAGE_TIMEOUT_MS, claudeTimeoutMs()) : claudeTimeoutMs();
+    const timeoutMs = claudeTimeoutMs(image);
     let clearTimer = () => {};
 
     const settle = (fn) => {
@@ -888,10 +887,12 @@ function runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns
         }));
       }
 
-      // Without a result line, stdout is only the stream's own events, never an answer.
-      if (image && !parsed) {
-        log('error', { event: 'cli_failed', detail: 'no result event', ...diagnostics });
-        return reject(new EngineError(`Claude CLI (${engine}) failed: no result event`, { engine, reason: 'no result event' }));
+      // Without a good result line there is no answer: stdout is only the stream's own
+      // events, or an API error that a caller looking for JSON would take as its data.
+      if (image && (!parsed || parsed.is_error)) {
+        const detail = parsed ? shortReason(parsed.result || parsed.subtype) : 'no result event';
+        log('error', { event: 'cli_failed', detail, ...diagnostics });
+        return reject(new EngineError(`Claude CLI (${engine}) failed: ${detail}`, { engine, reason: detail }));
       }
 
       log('info', { event: 'cli_done', engine, session_id: sessionId, request_id: requestId, duration_ms: duration, model: resolvedModel, num_turns: parsed?.num_turns ?? null, cost_usd: parsed?.total_cost_usd ?? null });
@@ -1018,9 +1019,11 @@ function engineTimeoutMs() {
 // take minutes: their cap is separate and longer than the fallbacks' 2 min.
 // ponytail: total wall-clock cap, not an idle timeout; make the stream one
 // idle-based if a long live answer ever gets cut.
-function claudeTimeoutMs() {
+export function claudeTimeoutMs(image = null) {
   const parsed = parseInt(process.env.CLAUDE_TIMEOUT_MS || '600000', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 600000;
+  const ms = Number.isFinite(parsed) && parsed > 0 ? parsed : 600000;
+  // Someone waits for a picture's answer, and the next login still needs its turn.
+  return image ? Math.min(IMAGE_TIMEOUT_MS, ms) : ms;
 }
 
 /**
