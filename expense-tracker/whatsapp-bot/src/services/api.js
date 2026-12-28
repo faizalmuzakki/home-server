@@ -50,7 +50,8 @@ export async function parseText(text, meta = {}) {
 }
 
 export async function parseImage(base64Image, meta = {}) {
-  const response = await api.post('/api/parse/image', { image: base64Image }, { meta });
+  // Longer than the API's own worst case: 30 s for the API key, then 130 s for the subscription.
+  const response = await api.post('/api/parse/image', { image: base64Image }, { meta, timeout: 180000 });
   return response.data;
 }
 
