@@ -20,7 +20,10 @@ async function askClaude(prompt, image) {
       'Authorization': `Bearer ${CLAUDE_API_SECRET}`,
     },
     // Low effort: pulling amount/vendor/date out of a short line is extraction, not reasoning.
-    body: JSON.stringify({ prompt, image, maxTurns: 1, effort: 'low', systemPrompt: JSON_ONLY_SYSTEM_PROMPT }),
+    // A picture can hold several orders, so it gets a bit more.
+    body: JSON.stringify({ prompt, image, maxTurns: 1, effort: image ? 'medium' : 'low', systemPrompt: JSON_ONLY_SYSTEM_PROMPT }),
+    // claude-api gives a picture 60 s per login, and there are two.
+    signal: image && AbortSignal.timeout(130_000),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
@@ -50,7 +53,7 @@ async function askAboutImage(prompt, image) {
           { type: 'text', text: prompt },
         ],
       }],
-    });
+    }, { timeout: 30_000, maxRetries: 0 }); // no retry: the subscription is the second try
     const textBlock = response.content.find((block) => block.type === 'text');
     if (!textBlock) throw new Error('Claude response contained no text block');
     return {

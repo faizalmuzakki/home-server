@@ -4,7 +4,7 @@ import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import express from 'express';
-import promptRoutes, { buildArgs, imageInput, isValidImage, resultEvent, resetQuotaCooldown } from '../src/routes/prompt.js';
+import promptRoutes, { buildArgs, imageInput, isValidImage, resultEvent, resetQuotaCooldown, getQuotaCooldownUntil } from '../src/routes/prompt.js';
 
 const image = { media_type: 'image/jpeg', data: '/9j/AAAA' };
 
@@ -90,6 +90,7 @@ if (!process.env.CLAUDE_CONFIG_DIR) {
     const res = await post({ prompt: 'read this', image });
     assert.equal(res.status, 200);
     assert.match((await res.json()).result.result, /read this/);
+    assert.ok(getQuotaCooldownUntil('cl') > Date.now());
   });
 });
 
@@ -103,5 +104,45 @@ test('an engine that cannot see pictures is skipped, never asked', async () => {
 
 test('a bad picture is refused', async () => {
   const res = await post({ prompt: 'read this', image: { media_type: 'text/html', data: 'AAAA' } });
+  assert.equal(res.status, 400);
+});
+
+test('no result line is a failure, not an answer', async () => {
+  await withFakeClaude(`console.log(JSON.stringify({ type: 'system' }));`, 'cl', async () => {
+    const res = await post({ prompt: 'read this', image });
+    assert.equal(res.status, 500);
+    assert.match((await res.json()).error, /no result event/);
+  });
+});
+
+test('a CLI that exits without reading a large picture reports its own error', async () => {
+  await withFakeClaude(`console.error('boom'); process.exit(1);`, 'cl', async () => {
+    const res = await post({ prompt: 'read this', image: { ...image, data: 'A'.repeat(4_000_000) } });
+    assert.equal(res.status, 500);
+    assert.match((await res.json()).error, /boom/);
+  });
+});
+
+test('a CLI that hangs on a picture is stopped', { timeout: 10_000 }, async () => {
+  const saved = process.env.CLAUDE_TIMEOUT_MS;
+  process.env.CLAUDE_TIMEOUT_MS = '500';
+  try {
+    await withFakeClaude('setInterval(() => {}, 1000);', 'cl', async () => {
+      const res = await post({ prompt: 'read this', image });
+      assert.equal(res.status, 500);
+      assert.match((await res.json()).error, /timed out/);
+    });
+  } finally {
+    if (saved === undefined) delete process.env.CLAUDE_TIMEOUT_MS;
+    else process.env.CLAUDE_TIMEOUT_MS = saved;
+  }
+});
+
+test('streaming refuses a picture instead of ignoring it', async () => {
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/api/prompt/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: 'read this', image }),
+  });
   assert.equal(res.status, 400);
 });

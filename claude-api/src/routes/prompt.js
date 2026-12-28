@@ -129,6 +129,10 @@ router.post('/stream', async (req, res) => {
     return res.status(400).json({ error: 'prompt is required and must be a string' });
   }
 
+  if (req.body.image !== undefined) {
+    return res.status(400).json({ error: 'image is not supported when streaming; use POST /api/prompt' });
+  }
+
   if (activeSessions.size >= MAX_CONCURRENT) {
     log('warn', { event: 'rejected', reason: 'max_concurrent', active: activeSessions.size, max: MAX_CONCURRENT, request_id: req.id });
     return res.status(429).json({ error: 'Too many concurrent requests. Try again later.' });
@@ -481,6 +485,7 @@ function describeFailure({ parsed, stderr, code, maxTurns }) {
   return `exited with code ${code}`;
 }
 
+const IMAGE_TIMEOUT_MS = 60_000;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
 
 export function isValidImage(image) {
@@ -803,7 +808,8 @@ function runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns
     let timedOut = false;
     let settled = false;
     let graceTimer = null;
-    const timeoutMs = claudeTimeoutMs();
+    // Someone waits for the picture's answer, and the next login still needs its turn.
+    const timeoutMs = image ? Math.min(IMAGE_TIMEOUT_MS, claudeTimeoutMs()) : claudeTimeoutMs();
     let clearTimer = () => {};
 
     const settle = (fn) => {
@@ -880,6 +886,12 @@ function runClaudeEngine(engine, { prompt, systemPrompt, model, effort, maxTurns
           reason: detail,
           quota: isQuotaText(detail),
         }));
+      }
+
+      // Without a result line, stdout is only the stream's own events, never an answer.
+      if (image && !parsed) {
+        log('error', { event: 'cli_failed', detail: 'no result event', ...diagnostics });
+        return reject(new EngineError(`Claude CLI (${engine}) failed: no result event`, { engine, reason: 'no result event' }));
       }
 
       log('info', { event: 'cli_done', engine, session_id: sessionId, request_id: requestId, duration_ms: duration, model: resolvedModel, num_turns: parsed?.num_turns ?? null, cost_usd: parsed?.total_cost_usd ?? null });
