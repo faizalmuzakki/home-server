@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react'
 import Calories from './Calories.jsx'
+import { localDate } from './localDate.js'
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3000'
 
@@ -29,8 +30,8 @@ const getCurrentMonthRange = () => {
   const start = new Date(now.getFullYear(), now.getMonth(), 1)
   const end = new Date(now.getFullYear(), now.getMonth() + 1, 0)
   return {
-    startDate: start.toISOString().split('T')[0],
-    endDate: end.toISOString().split('T')[0]
+    startDate: localDate(start),
+    endDate: localDate(end)
   }
 }
 
@@ -144,7 +145,7 @@ function TransactionModal({ isOpen, onClose, transaction, categories, onSave, on
     description: '',
     vendor: '',
     category_id: '',
-    date: new Date().toISOString().split('T')[0],
+    date: localDate(),
     type: 'expense'
   })
 
@@ -176,7 +177,7 @@ function TransactionModal({ isOpen, onClose, transaction, categories, onSave, on
         description: transaction.description || '',
         vendor: transaction.vendor || '',
         category_id: transaction.category_id?.toString() || '',
-        date: transaction.date || new Date().toISOString().split('T')[0],
+        date: transaction.date || localDate(),
         type: transaction.type || 'expense'
       })
     } else {
@@ -185,7 +186,7 @@ function TransactionModal({ isOpen, onClose, transaction, categories, onSave, on
         description: '',
         vendor: '',
         category_id: '',
-        date: new Date().toISOString().split('T')[0],
+        date: localDate(),
         type: 'expense'
       })
     }
